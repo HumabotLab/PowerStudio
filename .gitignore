@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+logs/
+*.spec
+__pycache__/
+.pytest_cache/
+*.log
+settings.json
+ReferenceFiles/
