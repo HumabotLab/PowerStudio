@@ -96,7 +96,9 @@ class ConnectionBar(QFrame):
         for label, icon in ((self.input_voltage, "zap"), (self.temperature, "thermometer"),
                             (self.sample_rate, "activity")):
             summary.addWidget(_status_badge(label, icon))
-        summary.addWidget(self.mode_pill)
+        mode_badge = _status_badge(self.mode_pill, "sliders-horizontal", "modeBadge")
+        mode_badge.setToolTip(self.mode_pill.toolTip())
+        summary.addWidget(mode_badge)
         summary.addWidget(_status_badge(self.output_pill, "power", "outputBadge"))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 8, 10, 8)
@@ -124,6 +126,7 @@ class ConnectionBar(QFrame):
             (self.input_voltage, ("输入 655.35 V", "输入 — V")),
             (self.temperature, ("温度 6553.5 ℃", "温度 -100.0 ℃", "温度 — ℃")),
             (self.sample_rate, ("频率 999 Hz", "频率 — Hz")),
+            (self.mode_pill, ("模式 CV", "模式 CC", "模式 —")),
             (self.output_pill, ("输出未知", "输出开", "输出关")),
         ):
             label.ensurePolished()
@@ -131,9 +134,6 @@ class ConnectionBar(QFrame):
             badge = label.parentWidget()
             if badge is not None and badge.property("statusBadge"):
                 badge.setFixedWidth(label.width() + 46)
-        self.mode_pill.ensurePolished()
-        self.mode_pill.setFixedWidth(max(self.mode_pill.fontMetrics().horizontalAdvance(text)
-                                        for text in ("模式 CV", "模式 CC", "模式 —")) + 22)
         self.connection_badge.setFixedWidth(self.connection_badge.layout().sizeHint().width())
         self.summary.setFixedWidth(self.summary.layout().sizeHint().width())
 
@@ -258,6 +258,9 @@ class ConnectionBar(QFrame):
             badge.update()
             if badge.objectName() == "outputBadge":
                 badge.icon_view.tone = "white" if kind == "on" else "text"
+                badge.icon_view.update()
+            elif badge.objectName() == "modeBadge":
+                badge.icon_view.tone = {"cv": "green", "cc": "amber"}.get(kind, "muted")
                 badge.icon_view.update()
 
 

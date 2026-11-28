@@ -29,6 +29,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     --paths $root `
     --add-data "$(Join-Path $root 'app\theme.qss');app" `
     --add-data "$(Join-Path $root 'app\icon.ico');app" `
+    --add-data "$(Join-Path $root 'LICENSE');." `
     --version-file (Join-Path $root "tools\version_info.txt") `
     --distpath (Join-Path $root "dist") `
     --workpath (Join-Path $root "build") `

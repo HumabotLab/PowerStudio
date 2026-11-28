@@ -496,16 +496,6 @@ QLabel#linkPill[kind="off"], QLabel#linkPill[kind="busy"] {
     background: #2A2F38;
 }
 
-QLabel#modePill[kind="cv"] {
-    color: #3DDC97;
-    background: #173028;
-}
-
-QLabel#modePill[kind="cc"] {
-    color: #F5A524;
-    background: #3A2E14;
-}
-
 QLabel#outputPill[kind="on"] {
     color: #FFFFFF;
     background: #E5484D;
@@ -601,19 +591,20 @@ QFrame#statusSeparator {
     border: none;
 }
 
-QFrame#metricBadge, QFrame#outputBadge, QFrame#connectionBadge {
+QFrame#metricBadge, QFrame#outputBadge, QFrame#connectionBadge, QFrame#modeBadge {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #252526, stop:1 #1F1F1F);
     border: 1px solid #3C3C3C;
     border-radius: 17px;
 }
 
-QFrame#metricBadge[kind="on"], QFrame#connectionBadge[kind="on"] {
+QFrame#metricBadge[kind="on"], QFrame#connectionBadge[kind="on"], QFrame#modeBadge[kind="cv"] {
     background: #173028;
     border-color: #0E7A45;
 }
 
 QFrame#connectionSummary QLabel#readingPill,
-QFrame#connectionSummary QLabel#outputPill {
+QFrame#connectionSummary QLabel#outputPill,
+QFrame#connectionSummary QLabel#modePill {
     background: transparent;
     border: none;
     border-radius: 0;
@@ -632,24 +623,21 @@ QFrame#connectionSummary QLabel#readingPill[kind="on"] {
 }
 
 QFrame#connectionSummary QLabel#modePill {
-    background: transparent;
-    border: 1px solid #3C3C3C;
-    border-radius: 17px;
     color: #8B93A1;
-    padding: 0 8px;
     font-size: 14px;
     font-weight: 600;
 }
 
 QFrame#connectionSummary QLabel#modePill[kind="cv"] {
-    background: #173028;
     color: #3DDC97;
-    border-color: #0E7A45;
 }
 
 QFrame#connectionSummary QLabel#modePill[kind="cc"] {
-    background: #3A2E14;
     color: #F5A524;
+}
+
+QFrame#modeBadge[kind="cc"] {
+    background: #3A2E14;
     border-color: #B86E00;
 }
 
@@ -708,10 +696,45 @@ QFrame#readoutExtrema QLabel#extremaValue {
     font-weight: 700;
 }
 
-QFrame#plotToolGroup, QFrame#plotToolOverflow {
+QFrame#plotToolGroup, QFrame#plotToolOverflow, QFrame#waveformNavigator {
     background: #1F1F1F;
     border: 1px solid #2B2B2B;
     border-radius: 9px;
+}
+
+QFrame#waveformNavigator QPushButton#navigatorToggle {
+    background: #2A2F38;
+    border: 1px solid #3C3C3C;
+    border-radius: 8px;
+    padding: 0;
+}
+
+QFrame#waveformNavigator QPushButton#navigatorToggle:hover {
+    background: #313131;
+    border-color: #67C9F3;
+}
+
+QFrame#waveformNavigator QPushButton#navigatorReturn {
+    background: #173028;
+    color: #3DDC97;
+    border: 1px solid #3DDC97;
+    border-radius: 9px;
+    padding: 0 12px;
+    font-weight: 600;
+}
+
+QFrame#waveformNavigator QPushButton#navigatorReturn:enabled:hover {
+    background: #252526;
+}
+
+QFrame#waveformNavigator QPushButton#navigatorReturn[following="true"] {
+    color: #CCCCCC;
+}
+
+QFrame#waveformNavigator QPushButton#navigatorReturn[following="false"]:disabled {
+    color: #9AA3B2;
+    background: #252526;
+    border-color: #3C3C3C;
 }
 
 QMenu QLabel, QMenu QCheckBox, QMenu QRadioButton {

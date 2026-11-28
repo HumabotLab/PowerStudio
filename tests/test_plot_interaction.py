@@ -365,6 +365,56 @@ def test_toggle_labels_describe_next_action_and_pause_holds_rendered_data(render
     assert panel.y_button.text() == "纵轴手动"
 
 
+def test_live_range_scrolls_between_samples_without_reloading_curve_data(rendered_panel, monkeypatch):
+    _application, panel = rendered_panel
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    panel.clear()
+    panel.add_sample(Sample(0, 5, 1, 5, 19, 25, False, True))
+    now += 30
+    panel.add_sample(Sample(30, 5.02, 1, 5.02, 19, 25, False, True))
+    panel._on_frame()
+    curve = panel.curves["voltage_v"]
+    samples = curve.xData
+    assert panel._master().viewRange()[0] == pytest.approx([0, 30])
+
+    for step in range(1, 4):
+        now += 0.016
+        panel._on_frame()
+        assert panel._master().viewRange()[0] == pytest.approx([step * 0.016, 30 + step * 0.016])
+        assert curve.xData is samples
+
+    now += 0.052
+    panel.add_sample(Sample(30.1, 5.03, 1, 5.03, 19, 25, False, True))
+    panel._on_frame()
+    assert panel._master().viewRange()[0] == pytest.approx([0.1, 30.1])
+    assert curve.xData[-1] == 30.1
+
+    now += 1
+    panel._on_frame()
+    stopped_range = panel._master().viewRange()[0]
+    now += 1
+    panel._on_frame()
+    assert panel._master().viewRange()[0] == stopped_range
+
+
+@pytest.mark.parametrize("stop_following", ["pause", "pan"])
+def test_live_range_stays_fixed_when_following_stops(rendered_panel, monkeypatch, stop_following):
+    _application, panel = rendered_panel
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    panel.clear()
+    panel.add_sample(Sample(30, 5, 1, 5, 19, 25, False, True))
+    panel._on_frame()
+    if stop_following == "pause":
+        panel.hold_button.click()
+    else:
+        panel._master().sigRangeChangedManually.emit([True, False])
+    now += 0.05
+    panel._on_frame()
+    assert panel._master().viewRange()[0] == pytest.approx([0, 30])
+
+
 def test_chart_menu_has_measurement_actions_and_no_plotting_internals(rendered_panel):
     from PySide6.QtWidgets import QMenu
     _application, panel = rendered_panel

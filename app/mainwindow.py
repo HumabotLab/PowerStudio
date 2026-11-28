@@ -38,7 +38,7 @@ from axpp.simulator import Simulator
 from axpp.transport import SIMULATOR_PORT
 
 APP_TITLE = "Power Studio"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 
 class DeviceBridge(QObject):

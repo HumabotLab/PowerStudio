@@ -93,6 +93,7 @@ def icon_color(tone: str) -> str:
         "muted": "#6E6E6E" if light else "#858585",
         "white": "#FFFFFF",
         "green": "#0E7A45" if light else "#39D778",
+        "amber": "#B86E00" if light else "#F5A524",
     }.get(tone, tone)
 
 

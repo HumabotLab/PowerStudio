@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -31,12 +32,14 @@ from PySide6.QtWidgets import (
 from app.theme import colors
 from app.icons import (ActionButton, CONTROL_HEIGHT, LucideComboBox,
                        IconView, button_icon, lucide_icon)
+from app.panels.waveform_navigator import MIN_TIME_SPAN, WaveformNavigator, pan_range
 
 pg.setConfigOptions(antialias=False, foreground=colors()["plot_fg"], background=colors()["plot_bg"])
 
 _CAPACITY = 180_000
 _HISTORY_LIMIT = 500_000
-_FRAME_MS = 33
+_FRAME_MS = 16
+_LIVE_SCROLL_GRACE_S = 0.25
 _WINDOWS = (("10 秒", 10.0), ("30 秒", 30.0), ("1 分", 60.0), ("5 分", 300.0))
 _CSV_FIELDS = (
     ("时间", "t", "s"),
@@ -376,8 +379,11 @@ class PlotPanel(QFrame):
         self._view = "live"
         self._layout_mode = "overlay"
         self._dirty = False
+        self._navigation_dirty = False
         self._hold = False
+        self._paused_until: float | None = None
         self._follow_x = True
+        self._live_time_origin = 0.0
         self._y_mode = "fit"
         self._fitting = False
         self._window_s = 30.0
@@ -480,21 +486,34 @@ class PlotPanel(QFrame):
         self.canvas.setBackground(colors()["plot_bg"])
         self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.canvas.installEventFilter(self)
+        viewport = self.canvas.viewport()
+        viewport.setToolTip(
+            "主曲线绘图区\n滚轮缩放时间轴\nShift + 滚轮横向平移\n按住鼠标左键拖动以横向平移"
+        )
+        viewport.installEventFilter(self)
         self.curves = {}
         for key, title, color, _fmt, _unit, _checked, _span in CHANNELS:
-            curve = pg.PlotDataItem(pen=pg.mkPen(color, width=1.5), name=title, antialias=True)
+            # Qt draws antialiased single-pixel lines much faster on dense traces.
+            curve = pg.PlotDataItem(
+                pen=pg.mkPen(color, width=1), name=title, antialias=True, autoDownsampleFactor=1.0,
+            )
             curve.setClipToView(True)
             curve.setDownsampling(auto=True, method="peak")
             self.curves[key] = curve
         self.measure = QLabel("")
         self.measure.setObjectName("hint")
         self.measure.hide()
+        self.navigator = WaveformNavigator()
+        self.navigator.range_changed.connect(self._navigate_x)
+        self.navigator.return_requested.connect(self._resume_live)
+        self.navigator.preview_requested.connect(self._update_navigator_preview)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(self._toolbar)
         layout.addWidget(self.canvas, 1)
+        layout.addWidget(self.navigator)
         layout.addWidget(self.measure)
 
         self.sample_hz.valueChanged.connect(self._on_sample_rate)
@@ -507,6 +526,7 @@ class PlotPanel(QFrame):
         self.clear_button.clicked.connect(self._click_clear)
         self.canvas.scene().sigMouseClicked.connect(self._on_plot_click)
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(_FRAME_MS)
         self._timer.timeout.connect(self._on_frame)
         self._timer.start()
@@ -541,6 +561,7 @@ class PlotPanel(QFrame):
         self._scene = None
         self._dirty = True
         self.sample_hz.update()
+        self.navigator.apply_theme()
 
     def _on_sample_rate(self, hz: int) -> None:
         self.sample_hz_changed.emit(hz)
@@ -550,6 +571,8 @@ class PlotPanel(QFrame):
 
     def add_sample(self, sample: Sample) -> None:
         was_empty = self._count == 0
+        if was_empty:
+            self._live_time_origin = time.monotonic() - sample.t
         index = self._head
         self._t[index] = sample.t
         for key in self._series:
@@ -571,11 +594,18 @@ class PlotPanel(QFrame):
             return
         self._count = 0
         self._head = 0
-        self._dirty = False
+        if self._hold:
+            self._paused_until = -math.inf
         self._y_limits.clear()
         self._follow_x = True
         self._redraw()
         self.data_state_changed.emit()
+
+    def _resume_live(self) -> None:
+        self._hold = False
+        self._paused_until = None
+        self._sync_plot_actions()
+        self.show_live()
 
     def fit(self) -> None:
         self._fitting = True
@@ -591,12 +621,13 @@ class PlotPanel(QFrame):
         self._fitting = False
 
     def show_live(self) -> None:
+        if self._view != "live":
+            self.navigator.reset_source()
         self._view = "live"
         self._follow_x = not self._hold
         self.return_button.hide()
         self._align_toolbar()
         self._y_limits.clear()
-        self._dirty = True
         self._redraw()
         self.data_state_changed.emit()
 
@@ -640,19 +671,19 @@ class PlotPanel(QFrame):
             QMessageBox.warning(self, "打开", "文件里没有可用的时间、电压或电流列。")
             return
         self._hist_t, self._hist, self._hist_cc, self._hist_on = loaded
+        self.navigator.reset_source()
         self._view = "history"
         self._follow_x = False
         self._y_limits.clear()
         self.return_button.show()
         self._align_toolbar()
-        self._dirty = True
+        self._set_x_range(float(self._hist_t[0]), float(self._hist_t[-1]))
         self._redraw()
         self.data_state_changed.emit()
 
     def _on_layout(self) -> None:
         self._layout_mode = str(self.layout_box.currentData())
         self._scene = None
-        self._dirty = True
         self._redraw()
 
     def _on_window(self) -> None:
@@ -660,19 +691,34 @@ class PlotPanel(QFrame):
         self._dirty = True
 
     def _on_frame(self) -> None:
-        if self._hold or not self._dirty:
-            return
-        self._dirty = False
-        self._redraw()
+        if self._navigation_dirty or (self._dirty and not self._hold):
+            self._redraw()
+        elif self.isVisible() and self._scene and self._scene[1] and self._count and self._follows_live():
+            self._advance_live_range()
+
+    def _follows_live(self) -> bool:
+        return self._view == "live" and self._follow_x and not self._hold
+
+    def _advance_live_range(self) -> tuple[float, float]:
+        latest = self._latest_t()
+        elapsed = time.monotonic() - self._live_time_origin
+        # Advance between samples, then stop scrolling if feedback stalls.
+        end = max(self._window_s, latest, min(elapsed, latest + _LIVE_SCROLL_GRACE_S))
+        start = end - self._window_s
+        if self._master().viewRange()[0] != [start, end]:
+            self._set_x_range(start, end)
+        return start, end
 
     def _toggle_hold(self) -> None:
         self._flash(self.hold_button)
         self._hold = not self._hold
+        self._paused_until = (self._latest_live_t() if self._count else -math.inf) if self._hold else None
         self._sync_plot_actions()
         if not self._hold:
             if self._view == "live":
                 self._follow_x = True
             self._dirty = True
+        self._sync_navigator()
 
     def _sync_plot_actions(self) -> None:
         """Toggle button labels describe the next action, not the current state."""
@@ -715,29 +761,33 @@ class PlotPanel(QFrame):
         self._redraw()
 
     def _redraw(self) -> None:
+        self._dirty = False
+        self._navigation_dirty = False
         visible = tuple(key for key, *_rest in CHANNELS if self.checks[key].isChecked())
         signature = (self._layout_mode, visible)
         if signature != self._scene:
+            prior_range = self._master().viewRange()[0] if self._plots else (0, self._window_s)
             self._scene = signature
             self._build_scene(list(visible))
-        if self._active_count() == 0 or not visible:
+            self._set_x_range(*prior_range)
+            self.navigator.schedule_preview()
+        bounds = self._sync_navigator()
+        if bounds is None or not visible:
             for curve in self.curves.values():
                 curve.setData([], [])
-            self._set_x_range(0, self._window_s)
+            if bounds is None:
+                self._set_x_range(0, self._window_s)
             self._apply_y(visible, None)
             self._apply_grid()
             self._update_cursor_marks()
             self._update_measure()
             return
-        end = self._latest_t()
-        following = self._follow_x and not self._hold and self._view == "live"
-        if following:
-            x0 = max(0.0, end - self._window_s)
-            x1 = max(self._window_s, end)
+        if self._follows_live():
+            x0, x1 = self._advance_live_range()
         else:
             x0, x1 = self._master().viewRange()[0]
             x0 = max(0.0, x0)
-        span = self._span(max(0.0, x0 - 0.05), x1 + 0.05)
+        span = self._display_span(max(0.0, x0 - 0.05), x1 + 0.05)
         times = None if span is None else span[0]
         for key, curve in self.curves.items():
             if key not in visible or span is None:
@@ -746,8 +796,6 @@ class PlotPanel(QFrame):
                 continue
             curve.show()
             curve.setData(times, span[1][key], connect="finite")
-        if following:
-            self._set_x_range(x0, x1)
         self._apply_time_unit(x1 - x0)
         self._apply_y(visible, span)
         self._align_stack_axes()
@@ -802,7 +850,8 @@ class PlotPanel(QFrame):
         self._install_cursors()
         self._install_cursor_marks()
         if self._plots:
-            self._plots[0].vb.sigResized.connect(self._sync_views)
+            self._master().sigResized.connect(self._sync_views)
+            self._master().sigXRangeChanged.connect(self._sync_navigator_range)
             self._sync_views()
 
     def _place_overlay(self, plot: pg.PlotItem, visible: list[str]) -> None:
@@ -909,8 +958,6 @@ class PlotPanel(QFrame):
         plot.vb.enableAutoRange(x=False, y=False)
         plot.vb.setDefaultPadding(0)
         plot.vb.setLimits(xMin=0)
-        plot.vb.wheelEvent = lambda event, axis=None, view=plot.vb: self._wheel(view, event)
-        plot.vb.sigRangeChangedManually.connect(self._on_user_x)
         for name in ("left", "bottom", "right"):
             axis = plot.getAxis(name)
             axis.setPen(pg.mkPen(colors()["axis"]))
@@ -1227,6 +1274,8 @@ class PlotPanel(QFrame):
         if not view.menuEnabled():
             view.setMenuEnabled(True)
         view._delete_menu_hooked = True
+        view.wheelEvent = lambda event, axis=None: self._wheel(view, event)
+        view.sigRangeChangedManually.connect(self._on_user_x)
 
         def raise_menu(ev, view=view):
             previous = getattr(self, "_context_menu", None)
@@ -1360,6 +1409,10 @@ class PlotPanel(QFrame):
         return None
 
     def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip and watched is self.canvas.viewport():
+            if not any(item.toolTip() for item in self.canvas.items(event.pos())):
+                QToolTip.showText(event.globalPos(), watched.toolTip(), watched, watched.rect())
+                return True
         if watched is self.canvas and event.type() == QEvent.Type.KeyPress:
             if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self._selected_cursor is not None:
                 self._delete_cursor(self._selected_cursor)
@@ -1415,26 +1468,74 @@ class PlotPanel(QFrame):
         if steps == 0:
             event.accept()
             return
-        factor = 0.85 ** steps
         left, right = self._master().viewRange()[0]
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            bounds = self._navigation_bounds()
+            if bounds is not None:
+                width = right - left
+                self._navigate_x(*pan_range(left - steps * width * 0.2, width, bounds))
+            event.accept()
+            return
+        factor = 0.85 ** steps
         anchor = view.mapSceneToView(event.scenePos()).x()
-        span = max(0.2, min(24 * 3600, (right - left) * factor))
+        span = max(MIN_TIME_SPAN, min(24 * 3600, (right - left) * factor))
         rel = (anchor - left) / max(right - left, 1e-12)
         new_left = max(0.0, anchor - rel * span)
-        self._follow_x = False
-        self._set_x_range(new_left, new_left + span)
-        self._dirty = True
+        self._navigate_x(new_left, new_left + span)
         event.accept()
 
     def _on_user_x(self, *_args) -> None:
         if self._fitting:
             return
         self._follow_x = False
+        self._navigation_dirty = True
+        self._sync_navigator()
+
+    def _navigate_x(self, start: float, end: float) -> None:
+        self._on_user_x()
+        self._set_x_range(start, end)
+
+    def _navigation_bounds(self) -> tuple[float, float] | None:
+        if not self._active_count():
+            return None
+        if self._view == "history":
+            first, last = float(self._hist_t[0]), float(self._hist_t[-1])
+        else:
+            first = float(self._t[0 if self._count < _CAPACITY else self._head])
+            last = self._latest_live_t()
+            if self._paused_until is not None:
+                last = min(last, self._paused_until)
+        if last < first or not (math.isfinite(first) and math.isfinite(last)):
+            return None
+        first = max(0.0, first)
+        return first, max(first + MIN_TIME_SPAN, last)
+
+    def _sync_navigator(self) -> tuple[float, float] | None:
+        bounds = self._navigation_bounds()
+        following = bounds is not None and self._follows_live()
+        can_return = self._view == "history" or (bounds is not None and not following)
+        self.navigator.set_state(bounds, can_return, following)
+        self._sync_navigator_range()
+        return bounds
+
+    def _sync_navigator_range(self, *_args) -> None:
+        self.navigator.set_view_range(*self._master().viewRange()[0])
+
+    def _update_navigator_preview(self) -> None:
+        bounds = self._navigation_bounds()
+        track = self.navigator.track
+        span = self._display_span(*bounds) if bounds is not None else None
+        if span is None:
+            track.set_preview(np.empty(0), [])
+            return
+        times, series = span
+        track.set_preview(times, [(color, series[key]) for key, _title, color, *_rest in self._visible_channels()])
 
     def _set_x_range(self, start: float, end: float) -> None:
         if not self._plots:
             return
-        self._plots[0].setXRange(max(0.0, start), max(end, max(0.0, start) + 0.2), padding=0)
+        start = max(0.0, start)
+        self._plots[0].setXRange(start, max(end, start + MIN_TIME_SPAN), padding=0)
 
     def _master(self) -> pg.ViewBox:
         return self._plots[0].vb
@@ -1521,6 +1622,9 @@ class PlotPanel(QFrame):
     def _latest_t(self) -> float:
         if self._view == "history":
             return 0.0 if len(self._hist_t) == 0 else float(self._hist_t[-1])
+        return self._latest_live_t()
+
+    def _latest_live_t(self) -> float:
         if self._count == 0:
             return 0.0
         return float(self._t[(self._head - 1) % _CAPACITY])
@@ -1538,6 +1642,16 @@ class PlotPanel(QFrame):
         if self._count < _CAPACITY:
             return np.arange(self._count)
         return np.concatenate((np.arange(self._head, _CAPACITY), np.arange(self._head)))
+
+    def _display_span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
+        if self._view == "history" or self._paused_until is None:
+            return self._span(x0, x1)
+        span = self._span(x0, min(x1, self._paused_until))
+        if span is None:
+            return None
+        times, series = span
+        end = np.searchsorted(times, self._paused_until, side="right")
+        return (times[:end], {key: values[:end] for key, values in series.items()}) if end else None
 
     def _span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
         if self._view == "history":
@@ -2053,9 +2167,12 @@ def _read_csv(path: str):
             if len(times) >= _HISTORY_LIMIT:
                 break
             try:
-                times.append(float(row[fields["时间"]]))
+                moment = float(row[fields["时间"]])
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(moment):
+                continue
+            times.append(moment)
             for title, key, _unit in _CSV_FIELDS:
                 if key == "t" or title not in fields:
                     continue

@@ -106,9 +106,12 @@ def test_status_data_changes_never_resize_summary_or_badges(theme):
     connection.resize(1180, 76)
     connection.show()
     application.processEvents()
+    mode_badge = connection.mode_pill.parentWidget()
+    assert mode_badge.icon_view.name == "sliders-horizontal"
+    assert mode_badge.icon_view.tone == "muted"
     widgets = (connection.summary, connection.connection_badge, connection.link_pill, connection.port_name,
                connection.input_voltage, connection.temperature, connection.sample_rate,
-               connection.mode_pill, connection.output_pill,
+               connection.mode_pill, mode_badge, connection.output_pill,
                connection.input_voltage.parentWidget(), connection.temperature.parentWidget(),
                connection.sample_rate.parentWidget(), connection.output_pill.parentWidget())
     baseline = [widget.geometry() for widget in widgets]
@@ -120,6 +123,7 @@ def test_status_data_changes_never_resize_summary_or_badges(theme):
             connection.set_output(output)
             connection.set_mode(output is True)
             application.processEvents()
+            assert mode_badge.icon_view.tone == ("amber" if output is True else "green")
             assert [widget.geometry() for widget in widgets] == baseline
     connection.set_connected(False)
     application.processEvents()
