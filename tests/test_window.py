@@ -38,7 +38,10 @@ def test_window_connects_to_simulator_and_writes_voltage():
     file_menu = menus[0].menu()
     file_items = {action.text(): action for action in file_menu.actions()}
     assert "新建文本文件" not in file_items
-    assert file_items["导出 CSV 数据…"].isEnabled() is False
+    assert not file_items["导出"].isEnabled()
+    assert not file_items["保存"].isEnabled()
+    assert file_items["打开…"].shortcut().toString() == "Ctrl+O"
+    assert file_items["保存"].shortcut().toString() == "Ctrl+S"
     assert file_items["退出"].isEnabled() is True
     device_items = {action.text(): action for action in menus[1].menu().actions()}
     assert device_items["打开输出"].isEnabled() is False
@@ -102,12 +105,14 @@ def test_window_connects_to_simulator_and_writes_voltage():
         application.processEvents()
         time.sleep(0.02)
     assert window._connected
-    assert file_items["导出 CSV 数据…"].isEnabled()
+    assert file_items["导出"].isEnabled()
+    assert file_items["保存"].isEnabled()
     assert device_items["连接设备"].isEnabled() is False
     assert device_items["断开设备"].isEnabled()
     assert device_items["关闭输出"].isEnabled()
     assert abs(_reading(window) - 5) < 0.05
     assert "19.72" in window.connection.input_voltage.text()
+    assert window.feedback.input_voltage.value.text() == "19.72"
     assert "29.3" in window.connection.temperature.text()
     assert not hasattr(window.connection, "device_title")
     assert window.connection.port_name.text() == window.connection.selected_port()
@@ -157,6 +162,117 @@ def _reading(window: MainWindow) -> float:
         return float(window.feedback.voltage.value.text())
     except ValueError:
         return 0.0
+
+
+def test_simulator_records_samples_during_ui_pause_and_offline_view(tmp_path, monkeypatch):
+    from threading import Event
+    from PySide6.QtWidgets import QFileDialog
+    from app import curve_records as records
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow({}, DeviceService())
+    window.show()
+    saved = tmp_path / "live.pslog"
+    historic = tmp_path / "offline.pslog"
+    records.save_samples(historic, [(0, 8, 1, 8, 19, 25, 0, 1)], Event(), lambda _p: None, 1)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(saved), ""))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(historic), ""))
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 4
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert predicate()
+
+    try:
+        window.plot.start_recording()
+        window.connection.link_button.click()
+        wait_for(lambda: window._connected and window.plot._count > 0)
+        wait_for(lambda: bool(window.status.acquisition.text()))
+        assert window.connection.selected_port() in window.status.connection.text()
+        assert window.status.recording.text().startswith("已记录")
+        window.plot.save_file()
+        wait_for(lambda: not window.plot._tasks.busy)
+        assert records.open_record(saved).count >= 1
+        wait_for(lambda: "数据点  0" not in window.status.points.text())
+        assert not window.plot._recording.stopping
+        window.plot.hold_button.click()
+        window.plot.open_file()
+        wait_for(lambda: window.plot._history is not None)
+        frozen = window.plot._count
+        # No Qt events are dispatched while the instrument thread continues polling.
+        time.sleep(.55)
+        assert window.plot._count == frozen
+        window.plot.stop_recording()
+        wait_for(lambda: window.plot._recording is None)
+        assert not window.status.recording.text()
+        info = records.open_record(saved)
+        assert info.count >= 4 and info.complete
+        assert window.plot._history.path == historic
+        assert window._connected and records.query_cursors(info, (0,))[0][1]["voltage_v"] < 6
+    finally:
+        window.close()
+        wait_for(lambda: not window.isVisible())
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_simulator_sequence_status_and_output_options():
+    from app.panels.sequence_panel import KIND_OFF, KIND_WAIT
+    from axpp.protocol import Command
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow({}, DeviceService())
+    window.show()
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert predicate()
+
+    try:
+        window.connection.link_button.click()
+        wait_for(lambda: window._connected and window._output_on is True)
+        sequence = window.control.sequence
+        sequence.add_step(KIND_OFF)
+        sequence._rows[0]["check"].setChecked(False)
+        sequence.add_step(KIND_WAIT)
+        sequence._rows[1]["timing"].setValue(0.23)
+        sequence.stop_output_on_completion.setChecked(True)
+        sequence.run_button.click()
+        assert window.status.sequence.text() == "序列运行中"
+        assert window.status.step.text() == "当前步骤  1/1"
+        assert [step["row"] for step in window._seq_steps] == [1]
+        assert window._seq_steps[0]["seconds"] == 0.23
+        wait_for(lambda: not window._seq_running and window._output_on is False)
+        assert window.status.message.text() == "序列已完成"
+        assert not window.status.step.text()
+
+        window._device.write_raw(Command.OUTPUT, 1, "测试开启输出")
+        wait_for(lambda: window._output_on is True)
+        sequence.stop_output_on_completion.setChecked(False)
+        sequence.stop_on_output_loss.setChecked(True)
+        sequence.clear_rows()
+        sequence.add_step(KIND_OFF)
+        sequence._rows[0]["timing"].setValue(0.2)
+        sequence.run_button.click()
+        wait_for(lambda: not window._seq_running and window._output_on is False)
+        assert window.status.message.text() == "序列已完成"
+
+        window._device.write_raw(Command.OUTPUT, 1, "测试开启输出")
+        wait_for(lambda: window._output_on is True)
+        sequence.clear_rows()
+        sequence.add_step(KIND_WAIT)
+        sequence._rows[0]["timing"].setValue(10)
+        sequence.run_button.click()
+        window._device.write_raw(Command.OUTPUT, 0, "测试意外关断")
+        wait_for(lambda: not window._seq_running)
+        assert "输出异常关闭" in window.status.message.text()
+        assert not window.status.sequence.text()
+    finally:
+        window.close()
+        app.processEvents()
 
 
 def test_menu_popups_survive_theme_changes():

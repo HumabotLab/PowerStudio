@@ -6,7 +6,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QFontDatabase, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -60,8 +60,8 @@ def test_all_five_pages_keep_compact_controls_when_sidebar_expands():
                     connection.port, connection.baud, panel.set_fields[0].box),
         "protect": (panel.protect_box, panel.actual_protect, panel.protect_fields[0].box),
         "list": (panel.list_box, panel.list_combo, panel.list_fields[0].box, panel.write_list),
-        "sequence": (panel.sequence.block_group, panel.sequence.action_group, panel.sequence.loop_group,
-                     panel.sequence.add_set_button, panel.sequence.loop_step),
+        "sequence": (panel.sequence.toolbar, panel.sequence.sequence_picker, panel.sequence.table,
+                     panel.sequence.loop_group, panel.sequence.loop_current, panel.sequence.loop_step),
         "settings": (panel.appearance_box, panel.theme_combo, panel.pin_combo, panel.confirm_field.box),
     }
     for page_id, widgets in widgets_by_page.items():
@@ -70,30 +70,80 @@ def test_all_five_pages_keep_compact_controls_when_sidebar_expands():
         application.processEvents()
         baseline = [(widget.x(), widget.width()) for widget in widgets]
         if page_id == "sequence":
-            table = panel.sequence.table
-            table_width = table.width()
-            scroll_range = table.horizontalScrollBar().maximum()
+            sequence = panel.sequence
+            table = sequence.table
+            page = panel.stack.currentWidget()
+            bar = page.horizontalScrollBar()
+            scroll_range = bar.maximum()
             columns = [table.columnWidth(index) for index in range(table.columnCount())]
+            visible_width = table.visibleRegion().boundingRect().width()
             assert scroll_range > 0
-        for width in (480, 700):
+            assert sequence.add_button.text() == "添加步骤"
+            assert sequence.loop_current.width() >= 70
+            heading = page.widget().layout().itemAt(0).widget()
+            assert heading.objectName() == "pageHeading"
+            assert sequence.run_button.parent() is sequence
+            assert sequence.run_button.y() < sequence.toolbar.y()
+        for width in (480, 700, 360):
             panel.resize(width, 720)
             application.processEvents()
             assert panel.width() == width
             assert [(widget.x(), widget.width()) for widget in widgets] == baseline
             if page_id == "sequence":
-                assert table.width() > table_width
-                assert table.horizontalScrollBar().maximum() <= scroll_range
                 assert [table.columnWidth(index) for index in range(table.columnCount())] == columns
-                table_width = table.width()
-                scroll_range = table.horizontalScrollBar().maximum()
+                if width == 480:
+                    assert 0 < bar.maximum() < scroll_range
+                    assert table.visibleRegion().boundingRect().width() > visible_width
                 if width == 700:
-                    assert scroll_range == 0
-                    assert not table.horizontalScrollBar().isVisible()
+                    assert bar.maximum() == 0
+                    assert not bar.isVisible()
+                if width == 360:
+                    assert bar.maximum() == scroll_range
+                    assert table.visibleRegion().boundingRect().width() == visible_width
             if page_id == "settings":
                 from PySide6.QtWidgets import QLabel
                 note = panel.stack.currentWidget().findChild(QLabel, "hint")
                 assert note.height() >= note.heightForWidth(note.width())
     panel.close()
+
+
+def test_sequence_settings_and_table_geometry():
+    from app.panels.sequence_panel import KIND_SET
+
+    application = _application()
+    panel = ControlPanel()
+    panel.resize(600, 720)
+    panel.set_page("sequence")
+    panel.show()
+    application.processEvents()
+    try:
+        sequence = panel.sequence
+        table = sequence.table
+        header = table.horizontalHeader()
+        last_column = table.columnCount() - 1
+        assert sequence.loop_group.geometry().bottom() < sequence.run_button.y()
+        assert sequence.loop_current.width() == sequence.loop_step.width()
+        assert sequence.run_button.width() == sequence.stop_button.width()
+        assert sequence.run_button.text() == "运行选中"
+        panel._actual_ovp.ensurePolished()
+        value_color = QPalette.ColorRole.WindowText
+        assert sequence.loop_current.palette().color(value_color) == panel._actual_ovp.palette().color(value_color)
+        assert table.viewport().height() == 0
+        assert header.sectionViewportPosition(last_column) + header.sectionSize(last_column) == header.viewport().width()
+
+        sequence.add_step(KIND_SET)
+        application.processEvents()
+        assert table.viewport().height() == table.rowHeight(0)
+        kind_cell = table.cellWidget(0, 2)
+        icon, text = (kind_cell.layout().itemAt(index).widget() for index in range(2))
+        midpoint = (icon.geometry().left() + text.geometry().right()) / 2
+        assert abs(midpoint - kind_cell.rect().center().x()) <= 1
+
+        sequence.clear_rows()
+        application.processEvents()
+        assert table.viewport().height() == 0
+    finally:
+        panel.close()
 
 
 @pytest.mark.parametrize("theme", ["dark", "light"])
@@ -107,7 +157,8 @@ def test_status_data_changes_never_resize_summary_or_badges(theme):
     connection.show()
     application.processEvents()
     mode_badge = connection.mode_pill.parentWidget()
-    assert mode_badge.icon_view.name == "sliders-horizontal"
+    temperature_badge = connection.temperature.parentWidget()
+    assert mode_badge.icon_view.name == "gauge"
     assert mode_badge.icon_view.tone == "muted"
     widgets = (connection.summary, connection.connection_badge, connection.link_pill, connection.port_name,
                connection.input_voltage, connection.temperature, connection.sample_rate,
@@ -123,7 +174,7 @@ def test_status_data_changes_never_resize_summary_or_badges(theme):
             connection.set_output(output)
             connection.set_mode(output is True)
             application.processEvents()
-            assert mode_badge.icon_view.tone == ("amber" if output is True else "green")
+            assert mode_badge.icon_view.tone == ("amber" if output is True else temperature_badge.icon_view.tone)
             assert [widget.geometry() for widget in widgets] == baseline
     connection.set_connected(False)
     application.processEvents()
@@ -139,7 +190,6 @@ def test_status_data_changes_never_resize_summary_or_badges(theme):
 
 @pytest.mark.parametrize("theme, background", [("dark", "#252526"), ("light", "#ffffff")])
 def test_plot_context_menu_and_axis_submenus_use_app_theme(theme, background):
-    from PySide6.QtGui import QPalette
     from app.panels.plot_panel import PlotPanel
     application = _application()
     use(theme)

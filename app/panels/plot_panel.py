@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-import csv
 import math
 import time
 from dataclasses import dataclass
-from functools import lru_cache
+from datetime import datetime, timezone
 from html import escape
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -24,38 +25,32 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from app.theme import colors
-from app.icons import (ActionButton, CONTROL_HEIGHT, LucideComboBox,
+from app import curve_records as records
+from app.file_outputs import dated_name, publish_output, temporary_output
+from app.theme import INPUT_VOLTAGE_COLOR, colors
+from app.icons import (ActionButton, CONTROL_HEIGHT, HelpIcon, LucideComboBox,
                        IconView, button_icon, lucide_icon)
 from app.panels.waveform_navigator import MIN_TIME_SPAN, WaveformNavigator, pan_range
+from app.panels.record_tasks import RecordTasks, choose_csv_mapping
+from app.panels.export_dialog import ExportDialog
+from app.panels.plot_options import choose_appearance
 
 pg.setConfigOptions(antialias=False, foreground=colors()["plot_fg"], background=colors()["plot_bg"])
 
 _CAPACITY = 180_000
-_HISTORY_LIMIT = 500_000
 _FRAME_MS = 16
 _LIVE_SCROLL_GRACE_S = 0.25
 _WINDOWS = (("10 秒", 10.0), ("30 秒", 30.0), ("1 分", 60.0), ("5 分", 300.0))
-_CSV_FIELDS = (
-    ("时间", "t", "s"),
-    ("输出电压", "voltage_v", "V"),
-    ("输出电流", "current_a", "A"),
-    ("输出功率", "power_w", "W"),
-    ("输入电压", "input_voltage_v", "V"),
-    ("温度", "temperature_c", "℃"),
-)
-_CSV_EXTRA = ("模式", "输出开关")
 
 CHANNELS = (
     ("voltage_v", "电压", "#3DDC97", ".2f", "V", True, (0, 35)),
     ("current_a", "电流", "#4C9AFF", ".2f", "A", True, (0, 12)),
     ("power_w", "功率", "#F5A524", ".2f", "W", False, (0, 350)),
-    ("input_voltage_v", "输入", "#A78BFA", ".2f", "V", False, (0, 30)),
+    ("input_voltage_v", "输入", INPUT_VOLTAGE_COLOR, ".2f", "V", False, (0, 30)),
 )
 
 _DELTA_SYMBOLS = {
@@ -79,6 +74,10 @@ class ChannelCheck(QCheckBox):
     def sizeHint(self) -> QSize:
         text = self.fontMetrics().horizontalAdvance(self.text())
         return QSize(18 + 6 + text + 2, CONTROL_HEIGHT)
+
+    def set_color(self, color: str) -> None:
+        self._color = QColor(color)
+        self.update()
 
     def minimumSizeHint(self) -> QSize:
         return self.sizeHint()
@@ -217,6 +216,43 @@ class Sample:
     output_on: bool
 
 
+@dataclass
+class LiveExport:
+    stamps: np.ndarray
+    series: dict[str, np.ndarray]
+    modes: np.ndarray
+    outputs: np.ndarray
+    metadata: dict
+
+    @property
+    def count(self) -> int:
+        return len(self.stamps)
+
+    def _indices(self, bounds):
+        low, high = bounds
+        return int(self.stamps.searchsorted(low)), int(self.stamps.searchsorted(high, side="right"))
+
+    def count_between(self, low, high):
+        left, right = self._indices((low, high))
+        return right - left
+
+    def overview(self):
+        times = self.stamps.astype(float) / records.US
+        return {key: records.reduce_live(times, self.series[key], 600, self.metadata["sample_hz"])
+                for key in records.CURVE_KEYS}
+
+    def write(self, choice, cancel, progress):
+        left, right = (0, self.count) if choice.bounds_us is None else self._indices(choice.bounds_us)
+        def rows():
+            for index in range(left, right):
+                values = (self.series[key][index] for key in records.CHANNEL_KEYS)
+                yield (int(self.stamps[index]), *(float(value) if np.isfinite(value) else None for value in values),
+                       int(self.modes[index]), int(self.outputs[index]))
+        if choice.path.suffix.lower() == ".csv":
+            return records.write_csv(choice.path, rows(), cancel, progress, right - left, choice.channels)
+        return records.save_samples(choice.path, rows(), cancel, progress, right - left, self.metadata, choice.channels)
+
+
 def _major_step(span: float) -> float:
     """可视范围均分 10 个大格，不再往下拆小格。"""
     if span <= 0 or not math.isfinite(span):
@@ -235,18 +271,17 @@ def _quantity_scale(low: float, high: float, unit: str) -> tuple[bool, float, st
 
 
 def _quantity_tick_strings(values, scale: float, spacing: float) -> list[str]:
-    return [_two_decimals(float(value) * float(scale)) for value in values]
+    return [_number_string(float(value) * float(scale), 2) for value in values]
 
 
-def _two_decimals(value: float) -> str:
-    # 避免微小负数被格式化为 -0.00。
-    return f"{0.0 if round(value, 2) == 0 else value:.2f}"
+def _number_string(value: float, digits: int) -> str:
+    return f"{0.0 if round(value, digits) == 0 else value:.{digits}f}"
 
 
 def _format_quantity(value: float, unit: str) -> str:
     _milli, factor, prefix = _quantity_scale(0.0, value, unit)
     shown = float(value) * factor
-    return f"{_two_decimals(shown)} {prefix}{unit}"
+    return f"{_number_string(shown, 2)} {prefix}{unit}"
 
 
 class MajorAxis(pg.AxisItem):
@@ -289,7 +324,6 @@ class QuantityAxis(MajorAxis):
         font = self.style["tickFont"] or QFont()
         capacity = max(1, int(size / (QFontMetrics(font).height() + 8)))
         divisions = max(count for count in (1, 2, 5, 10) if count <= capacity)
-        # 两位小数无法区分的刻度不再重复显示。
         step = max(abs(maxVal - minVal) / divisions, 0.01 / self.autoSIPrefixScale)
         return [(step, 0.0)]
 
@@ -331,17 +365,10 @@ class TimeAxis(MajorAxis):
     """按刻度间距显示秒、分或小时，数据本身仍是秒。"""
 
     def tickStrings(self, values, scale, spacing):
-        labels = []
-        for value in values:
-            if spacing >= 3600:
-                labels.append(f"{value / 3600:.2f}")
-            elif spacing >= 60:
-                labels.append(f"{value / 60:.1f}")
-            elif spacing >= 1:
-                labels.append(f"{value:.1f}")
-            else:
-                labels.append(f"{value:.2f}")
-        return labels
+        divisor = {"min": 60, "h": 3600}.get(self.labelUnits, 1)
+        unit_spacing = abs(spacing) / divisor
+        digits = 1 if unit_spacing >= 1 else 2
+        return [_number_string(float(value) / divisor, digits) for value in values]
 
     def tickValues(self, minVal, maxVal, size):
         levels = super().tickValues(minVal, maxVal, size)
@@ -362,6 +389,8 @@ class TimeAxis(MajorAxis):
 class PlotPanel(QFrame):
     sample_hz_changed = Signal(int)
     data_state_changed = Signal()
+    record_message = Signal(str, str)
+    display_preferences_changed = Signal(dict)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -369,13 +398,17 @@ class PlotPanel(QFrame):
         self._count = 0
         self._head = 0
         self._t = np.empty(_CAPACITY, np.float64)
-        self._series = {key: np.empty(_CAPACITY, np.float32) for key in _STORED}
+        self._series = {key: np.empty(_CAPACITY, np.float64) for key in _STORED}
         self._cc = np.empty(_CAPACITY, np.uint8)
         self._on = np.empty(_CAPACITY, np.uint8)
-        self._hist_t = np.empty(0, np.float64)
-        self._hist = {key: np.empty(0, np.float32) for key in _STORED}
-        self._hist_cc = np.empty(0, np.uint8)
-        self._hist_on = np.empty(0, np.uint8)
+        self._history: records.RecordInfo | None = None
+        self._saved_history_path: Path | None = None
+        self._history_cache: records.LodCache | None = None
+        self._history_points: dict[float, dict] = {}
+        self._history_plot: records.PlotData | None = None
+        self._tasks = RecordTasks(self)
+        self._recording: records.Recorder | None = None
+        self._closing_records = False
         self._view = "live"
         self._layout_mode = "overlay"
         self._dirty = False
@@ -384,14 +417,18 @@ class PlotPanel(QFrame):
         self._paused_until: float | None = None
         self._follow_x = True
         self._live_time_origin = 0.0
+        self._live_started_at: str | None = None
         self._y_mode = "fit"
         self._fitting = False
         self._window_s = 30.0
+        self._follow_width = self._window_s
         self._scene: tuple | None = None
         self._plots: list[pg.PlotItem] = []
         self._views: list[pg.ViewBox] = []
         self._extras: list[tuple[pg.AxisItem, pg.ViewBox]] = []
         self._y_limits: dict[str, tuple[float, float, float]] = {}
+        self._manual_y_ranges = {}
+        self._trace_styles = {key: (color, 1.0) for key, _title, color, *_rest in CHANNELS}
         self._syncing_cursor = False
         self._cursor_xs: list[float] = []
         self._c1: list[CursorGuide] = []
@@ -460,21 +497,19 @@ class PlotPanel(QFrame):
             self.clear_button,
         ):
             action_row.addWidget(button)
+        self.help_icon = HelpIcon(
+            "主曲线绘图区",
+            "滚轮缩放时间轴\nShift + 滚轮横向平移\n"
+            "按住鼠标左键拖动以横向平移\n双击绘图区放置测量游标",
+        )
+        action_row.addWidget(self.help_icon)
         self.more_button = _tool("", "ellipsis-vertical")
         self.more_button.setObjectName("overflowButton")
         self.more_button.setToolTip("更多操作")
         self.more_button.setAccessibleName("更多操作")
         self.more_menu = QMenu(self.more_button)
         self.more_menu.setObjectName("plotMoreMenu")
-        for text, icon in (
-            ("导出数据（CSV、Excel）", "download"),
-            ("保存曲线截图（PNG）", "image"),
-            ("曲线设置（线宽、颜色、网格）", "activity"),
-            ("游标设置（显示、隐藏、重置测量游标）", "scan"),
-            ("高级显示设置（坐标轴范围、数值精度等）", "settings"),
-        ):
-            action = self.more_menu.addAction(lucide_icon(icon), text)
-            action.setEnabled(False)
+        self.more_menu.aboutToShow.connect(self._populate_more_menu)
         self.more_button.clicked.connect(self._show_more_menu)
         self._toolbar = PlotToolbar((self.channel_tools, self.view_tools, self.plot_tools), self.more_button)
         self._toolbar_controls = (
@@ -486,23 +521,20 @@ class PlotPanel(QFrame):
         self.canvas.setBackground(colors()["plot_bg"])
         self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.canvas.installEventFilter(self)
-        viewport = self.canvas.viewport()
-        viewport.setToolTip(
-            "主曲线绘图区\n滚轮缩放时间轴\nShift + 滚轮横向平移\n按住鼠标左键拖动以横向平移"
-        )
-        viewport.installEventFilter(self)
         self.curves = {}
         for key, title, color, _fmt, _unit, _checked, _span in CHANNELS:
             # Qt draws antialiased single-pixel lines much faster on dense traces.
             curve = pg.PlotDataItem(
-                pen=pg.mkPen(color, width=1), name=title, antialias=True, autoDownsampleFactor=1.0,
+                pen=pg.mkPen(color, width=1), name=title, antialias=True,
             )
             curve.setClipToView(True)
-            curve.setDownsampling(auto=True, method="peak")
             self.curves[key] = curve
         self.measure = QLabel("")
         self.measure.setObjectName("hint")
         self.measure.hide()
+        self.record_label = QLabel("")
+        self.record_label.setObjectName("hint")
+        self.record_label.hide()
         self.navigator = WaveformNavigator()
         self.navigator.range_changed.connect(self._navigate_x)
         self.navigator.return_requested.connect(self._resume_live)
@@ -512,6 +544,7 @@ class PlotPanel(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(self._toolbar)
+        layout.addWidget(self.record_label)
         layout.addWidget(self.canvas, 1)
         layout.addWidget(self.navigator)
         layout.addWidget(self.measure)
@@ -534,8 +567,13 @@ class PlotPanel(QFrame):
         self._cursor_measure_timer.setSingleShot(True)
         self._cursor_measure_timer.setInterval(16)
         self._cursor_measure_timer.timeout.connect(self._update_cursor_marks)
+        self._record_timer = QTimer(self, interval=100)
+        self._record_timer.timeout.connect(self._poll_recording)
+        self._history_refine = QTimer(self, interval=100, singleShot=True)
+        self._history_refine.timeout.connect(self._request_history_refinement)
         self._sync_plot_actions()
         self._redraw()
+        self._populate_more_menu()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -564,15 +602,67 @@ class PlotPanel(QFrame):
         self.navigator.apply_theme()
 
     def _on_sample_rate(self, hz: int) -> None:
+        self.record_event("sample_rate", hz)
         self.sample_hz_changed.emit(hz)
 
     def _show_more_menu(self) -> None:
         self.more_menu.popup(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()) + QPoint(0, 4))
 
-    def add_sample(self, sample: Sample) -> None:
+    def _populate_more_menu(self) -> None:
+        menu = self.more_menu
+        menu.clear()
+        has_data = self._active_count() > 0
+        _plot_menu_action(menu, "导出数据…", lambda _: self.export_data(), "download", enabled=has_data)
+        _plot_menu_action(menu, "保存曲线截图（PNG）…", lambda _: self.save_plot_image(), "image", enabled=has_data)
+        _plot_menu_action(menu, "曲线外观…", lambda _: self._choose_appearance(), "activity")
+        cursors = menu.addMenu(lucide_icon("scan"), "测量游标")
+        self._populate_cursor_menu(cursors)
+
+    def apply_display_preferences(self, preferences) -> None:
+        if not isinstance(preferences, dict):
+            return
+        channels = preferences.get("channels")
+        if isinstance(channels, dict):
+            for key, current in self._trace_styles.items():
+                style = channels.get(key)
+                if not isinstance(style, (list, tuple)) or len(style) != 2:
+                    continue
+                color, width = style
+                chosen = QColor(color) if isinstance(color, str) else QColor()
+                color = chosen.name() if chosen.isValid() else current[0]
+                width = float(width) if isinstance(width, (int, float)) and .5 <= width <= 4 else current[1]
+                self._trace_styles[key] = color, width
+                self.checks[key].set_color(color)
+                self.curves[key].setPen(pg.mkPen(color, width=width))
+        grid = preferences.get("grid")
+        if isinstance(grid, bool):
+            self._grid_visible = grid
+        self._scene = None
+        self._redraw()
+
+    def _save_display_preferences(self) -> None:
+        self.display_preferences_changed.emit({
+            "channels": dict(self._trace_styles), "grid": self._grid_visible,
+        })
+
+    def _choose_appearance(self) -> None:
+        selection = choose_appearance(self, CHANNELS, self._trace_styles, self._grid_visible)
+        if selection is not None:
+            self.apply_display_preferences(selection)
+            self._save_display_preferences()
+
+    def _current_y_ranges(self) -> dict:
+        ranges = {key: self._manual_y_ranges.get(key, defaults) for key, *_, defaults in CHANNELS}
+        for (key, *_rest), view in zip(self._visible_channels(), self._views):
+            ranges[key] = tuple(view.viewRange()[1])
+        return ranges
+
+    def add_sample(self, sample: Sample, sampled_at: float | None = None) -> None:
         was_empty = self._count == 0
         if was_empty:
-            self._live_time_origin = time.monotonic() - sample.t
+            self._live_time_origin = (time.monotonic() if sampled_at is None else sampled_at) - sample.t
+            start = time.time() - (time.monotonic() - self._live_time_origin)
+            self._live_started_at = datetime.fromtimestamp(start, timezone.utc).isoformat()
         index = self._head
         self._t[index] = sample.t
         for key in self._series:
@@ -589,19 +679,35 @@ class PlotPanel(QFrame):
     def clear(self) -> None:
         self._delete_all_cursors()
         if self._view == "history":
-            self._clear_history()
             self.show_live()
             return
+        self.clear_live()
+
+    def clear_live(self) -> None:
         self._count = 0
         self._head = 0
         if self._hold:
             self._paused_until = -math.inf
+        if self._view != "live":
+            return
+        self._delete_all_cursors()
         self._y_limits.clear()
         self._follow_x = True
         self._redraw()
         self.data_state_changed.emit()
 
+    @property
+    def live_sample_count(self) -> int:
+        return self._count
+
     def _resume_live(self) -> None:
+        if self._history is not None:
+            first, last = self._history.bounds
+            left, right = self._master().viewRange()[0]
+            self._navigate_x(*pan_range(last - (right - left), right - left, (first, last)))
+            return
+        left, right = self._master().viewRange()[0]
+        self._follow_width = right - left
         self._hold = False
         self._paused_until = None
         self._sync_plot_actions()
@@ -610,76 +716,329 @@ class PlotPanel(QFrame):
     def fit(self) -> None:
         self._fitting = True
         self._y_mode = "fit"
+        self._manual_y_ranges.clear()
         self._sync_plot_actions()
         self._y_limits.clear()
-        if self._view == "history" and len(self._hist_t):
+        if self._history is not None:
             self._follow_x = False
-            self._set_x_range(float(self._hist_t[0]), float(self._hist_t[-1]))
+            self._set_x_range(*self._history.bounds)
         else:
             self._follow_x = True
+            self._follow_width = self._window_s
         self._redraw()
         self._fitting = False
 
     def show_live(self) -> None:
         if self._view != "live":
             self.navigator.reset_source()
+            self._tasks.reset_queries()
+            self._history = None
+            self._saved_history_path = None
+            self._history_cache = None
+            self._history_refine.stop()
+            self._history_plot = None
+            self._history_points.clear()
+            self._delete_all_cursors()
         self._view = "live"
         self._follow_x = not self._hold
+        self._sync_plot_actions()
         self.return_button.hide()
         self._align_toolbar()
         self._y_limits.clear()
         self._redraw()
+        self._show_record_label()
         self.data_state_changed.emit()
 
-    def export_csv(self) -> None:
-        count = self._active_count()
-        if count == 0:
-            return
-        path, _selected = QFileDialog.getSaveFileName(self, "保存", "PowerStudio.csv", "CSV (*.csv)")
-        if not path:
-            return
-        if not path.lower().endswith(".csv"):
-            path += ".csv"
-        times, series, _cc, _on, order = self._active_rows()
-        with open(path, "w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.writer(handle)
-            writer.writerow([_csv_title(title, unit) for title, _key, unit in _CSV_FIELDS] + list(_CSV_EXTRA))
-            for index in order:
-                writer.writerow(
-                    [
-                        f"{times[index]:.3f}",
-                        f"{series['voltage_v'][index]:.3f}",
-                        f"{series['current_a'][index]:.3f}",
-                        f"{series['power_w'][index]:.2f}",
-                        f"{series['input_voltage_v'][index]:.2f}",
-                        f"{series['temperature_c'][index]:.1f}",
-                        "恒流" if _cc[index] else "恒压",
-                        "开" if _on[index] else "关",
-                    ]
-                )
+    def export_data(self) -> None:
+        self._prepare_export(".csv")
 
-    def load_csv(self) -> None:
-        path, _selected = QFileDialog.getOpenFileName(self, "打开", "", "CSV (*.csv)")
+    def _prepare_export(self, suffix, associate=False) -> None:
+        if not self._active_count():
+            return
+        viewport = tuple(self._master().viewRange()[0])
+        info = self._history
+        if info is not None:
+            self._choose_export(info, viewport, suffix, associate)
+        elif self._recording is not None:
+            session = self._recording
+            offset = self._live_time_origin - session.start
+            recording_view = tuple(stamp + offset for stamp in viewport)
+
+            def prepare(cancel, _progress):
+                if not session.stopping:
+                    session.flush(cancel)
+                return records.open_record(session.path, cancel)
+
+            def prepared(source):
+                # Keep the file-task timer free to deliver the preview while the modal is open.
+                QTimer.singleShot(0, self, lambda: self._choose_export(source, recording_view, suffix, False))
+
+            self._tasks.file_job("正在读取当前记录…", prepare, prepared)
+        else:
+            self._choose_export(self._export_snapshot(), viewport, suffix, associate)
+
+    def _choose_export(self, source, viewport, suffix, associate):
+        historical = isinstance(source, records.RecordInfo)
+        current_bounds = tuple(round(stamp * records.US) for stamp in viewport)
+        if historical:
+            bounds_us = source.first, source.last
+            cache = self._history_cache if source is self._history else None
+            preview_key = "export-preview", source
+
+            def overview(cancel):
+                return records.query_view(source, source.bounds, 600, overview=True, cancel=cancel, cache=cache).curves
+        else:
+            bounds_us = int(source.stamps[0]), int(source.stamps[-1])
+            preview_key = "export-preview", object()
+
+            def overview(_cancel):
+                return source.overview()
+
+        names = {"input_voltage_v": "输入电压（Vin）", "voltage_v": "输出电压（Vout）",
+                 "current_a": "输出电流（Iout）", "power_w": "输出功率（Pout）"}
+        channels = [(key, label, self._trace_styles[key][0]) for key, label in names.items()]
+        count_in_range = None if historical else source.count_between
+        dialog = ExportDialog(self, bounds_us, current_bounds, source.count, channels, suffix, count_in_range)
+        self._tasks.query("export-preview", preview_key, overview, dialog.set_preview)
+        try:
+            choice = dialog.choice if dialog.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            self._tasks.cancel_query("export-preview")
+            dialog.deleteLater()
+        if choice is None:
+            return
+        if historical:
+            work = lambda cancel, progress: records.export_record_selection(
+                source, choice.path, choice.bounds_us, choice.channels, cancel, progress)
+        else:
+            work = lambda cancel, progress: source.write(choice, cancel, progress)
+
+        def saved(destination):
+            if (associate and source is self._history and destination.suffix.lower() == ".pslog"
+                    and choice.bounds_us in (None, bounds_us)
+                    and set(choice.channels) == set(records.CURVE_KEYS)):
+                self._saved_history_path = destination
+            self.record_message.emit(f"已导出 {destination.name}", "info")
+
+        self._tasks.file_job("正在导出原始采样…", work, saved)
+
+    def save_plot_image(self) -> None:
+        if not self._active_count():
+            return
+        path, _selected = self._output_dialog("保存曲线截图", ".png", "PNG 图片 (*.png)")
         if not path:
             return
+        image = self.canvas.grab().toImage()
+        target = _with_suffix(path, ".png")
+
+        def work(cancel, _progress):
+            temporary = temporary_output(target)
+            try:
+                if not image.save(str(temporary), "PNG"):
+                    raise OSError("无法保存曲线截图。")
+                if cancel.is_set():
+                    raise records.Cancelled()
+                return publish_output(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        self._tasks.file_job("正在保存曲线截图…", work,
+                             lambda saved: self.record_message.emit(f"已保存 {saved.name}", "info"))
+
+    def open_file(self) -> None:
+        path, _selected = QFileDialog.getOpenFileName(
+            self, "打开曲线数据", "", "曲线数据 (*.pslog *.csv);;PowerStudio 记录 (*.pslog);;CSV 数据 (*.csv)")
+        if not path:
+            return
+        source = Path(path)
+        suffix = source.suffix.lower()
+        if suffix == ".csv":
+            self._load_csv(source)
+        elif suffix == ".pslog":
+            self._open_record(source)
+        else:
+            QMessageBox.warning(self, "打开曲线数据", "请选择 .pslog 或 .csv 文件。")
+
+    def _load_csv(self, source: Path) -> None:
         try:
-            loaded = _read_csv(path)
-        except (OSError, ValueError, csv.Error) as exc:
-            QMessageBox.warning(self, "打开", f"无法读取曲线文件：{exc}")
+            target = self._tasks.import_target(source)
+        except OSError as exc:
+            QMessageBox.warning(self, "导入数据", str(exc))
             return
-        if loaded is None:
-            QMessageBox.warning(self, "打开", "文件里没有可用的时间、电压或电流列。")
+        if target.exists():
+            self._tasks.file_job("正在读取 CSV 缓存…", lambda cancel, _progress: records.open_record(target, cancel),
+                                 lambda info: self._show_history(info, source.name, native=False))
             return
-        self._hist_t, self._hist, self._hist_cc, self._hist_on = loaded
+        def start(mapping=None, decimal=None):
+            self._tasks.file_job(
+                "正在导入 CSV 并建立波形索引…",
+                lambda cancel, progress: records.import_csv(source, target, cancel, progress, mapping, decimal),
+                loaded, map_columns,
+            )
+
+        def loaded(result):
+            info, skipped = result
+            self._show_history(info, source.name, native=False)
+            if skipped:
+                self.record_message.emit(f"已导入 {info.count:,} 条，跳过 {skipped:,} 条无效时间记录。", "info")
+
+        def map_columns(request):
+            choice = choose_csv_mapping(self, request)
+            if choice is not None:
+                start(*choice)
+
+        start()
+
+    def _open_record(self, source: Path) -> None:
+        if self._recording is not None and source.resolve() == self._recording.path.resolve():
+            QMessageBox.information(self, "打开记录", "请先结束当前记录并等待索引建立。")
+            return
+        self._tasks.file_job("正在打开记录…", lambda cancel, _progress: records.open_record(source, cancel),
+                             lambda info: self._show_history(info, source.name))
+
+    def _show_history(self, info: records.RecordInfo, name: str, *, native=True) -> None:
+        if self._view == "live":
+            self._follow_width = self._master().viewRange()[0][1] - self._master().viewRange()[0][0]
+        self._delete_all_cursors()
+        self._tasks.reset_queries()
+        self._history = info
+        self._saved_history_path = info.path if native and info.complete else None
+        self._history_cache = records.LodCache()
+        self._history_refine.stop()
+        self._history_plot = None
+        self._history_points.clear()
         self.navigator.reset_source()
         self._view = "history"
         self._follow_x = False
+        self._sync_plot_actions()
         self._y_limits.clear()
         self.return_button.show()
         self._align_toolbar()
-        self._set_x_range(float(self._hist_t[0]), float(self._hist_t[-1]))
+        self._render_history(None)
+        self._set_x_range(*info.bounds)
         self._redraw()
+        self._show_record_label(name)
         self.data_state_changed.emit()
+
+    def save_file(self) -> None:
+        if self._history is not None:
+            if self._saved_history_path is not None and self._saved_history_path.is_file():
+                self.record_message.emit(f"当前记录已保存在 {self._saved_history_path.name}", "info")
+            else:
+                self.save_record()
+            return
+        session = self._recording
+        if session is None:
+            self.save_record()
+        elif session.stopping:
+            self.record_message.emit("正在完成记录，请稍候。", "info")
+        else:
+            self._tasks.file_job("正在保存已接收的采样…", lambda cancel, _progress: session.flush(cancel),
+                                 lambda _saved: self.record_message.emit(f"已保存采样至 {session.path.name}", "info"))
+
+    def save_record(self) -> None:
+        self._prepare_export(".pslog", associate=True)
+
+    def _output_dialog(self, title, suffix, file_filter):
+        return QFileDialog.getSaveFileName(
+            self, title, dated_name(suffix), file_filter, "", QFileDialog.Option.DontConfirmOverwrite)
+
+    def start_recording(self, device: str = "AX PP330S") -> None:
+        if self._recording is not None:
+            return
+        path, _selected = self._output_dialog("开始记录", ".pslog", "PowerStudio 记录 (*.pslog)")
+        if not path:
+            return
+        try:
+            self._recording = records.Recorder(_with_suffix(path, ".pslog"), {
+                "device": device, "started_at": datetime.now(timezone.utc).isoformat(),
+                "sample_hz": self.sample_hz.value(), "power_source": "device",
+            })
+        except OSError as exc:
+            QMessageBox.warning(self, "开始记录", str(exc))
+            return
+        self._record_timer.start()
+        self._show_record_label()
+        self.data_state_changed.emit()
+
+    def stop_recording(self) -> None:
+        if self._recording is not None and not self._recording.stopping:
+            self._recording.stop()
+            self._show_record_label()
+            self.data_state_changed.emit()
+
+    def recording_progress(self) -> tuple[float, int, bool] | None:
+        session = self._recording
+        if session is None:
+            return None
+        return time.monotonic() - session.start, session.sample_count, session.stopping
+
+    def record_sample(self, sample, sampled_at: float) -> None:
+        session = self._recording
+        if session is not None:
+            session.add(sample, sampled_at)
+
+    def record_event(self, kind, value="", sampled_at: float | None = None) -> None:
+        session = self._recording
+        if session is not None:
+            session.event(kind, value, time.monotonic() if sampled_at is None else sampled_at)
+
+    def _poll_recording(self) -> None:
+        session = self._recording
+        if session is not None and session.done:
+            self._recording = None
+            self._record_timer.stop()
+            self._show_record_label()
+            self.data_state_changed.emit()
+            if session.error:
+                self.record_message.emit(session.error, "error")
+                if not self._closing_records:
+                    QMessageBox.warning(self, "曲线记录", session.error)
+            elif not session.sample_count:
+                self.record_message.emit("记录已结束，期间未收到采样。", "info")
+            else:
+                self.record_message.emit(f"记录已保存到 {session.path.name}", "info")
+
+    def _show_record_label(self, name=None) -> None:
+        if self._history is not None:
+            if name is not None:
+                self._history_name = name
+            text = f"离线回放 · {self._history_name} · {self._history.count:,} 条"
+            if not self._history.complete:
+                text += " · 记录未正常完成，显示已提交的数据"
+        else:
+            text = ""
+        if self._recording is not None:
+            state = "正在完成记录" if self._recording.stopping else "正在记录"
+            active = f"{state} · {self._recording.path.name}"
+            text = f"{text}  |  {active}" if text else active
+        self.record_label.setText(text)
+        self.record_label.setVisible(bool(text))
+
+    def prepare_close(self) -> bool:
+        self._closing_records = True
+        self.stop_recording()
+        self._poll_recording()
+        if not self._tasks.prepare_close() or self._recording is not None:
+            return False
+        self._timer.stop()
+        self._dispose_scene()
+        return True
+
+    def closeEvent(self, event) -> None:
+        if not self.prepare_close():
+            event.ignore()
+            QTimer.singleShot(100, self, self.close)
+            return
+        super().closeEvent(event)
+
+    def _export_snapshot(self):
+        times, series, cc, output, order = self._active_rows()
+        stamps = np.rint(times[order] * records.US).astype(np.int64)
+        metadata = {"device": "AX PP330S", "started_at": self._live_started_at,
+                    "sample_hz": self.sample_hz.value()}
+        return LiveExport(stamps, {key: values[order] for key, values in series.items()},
+                          cc[order], output[order], metadata)
 
     def _on_layout(self) -> None:
         self._layout_mode = str(self.layout_box.currentData())
@@ -688,6 +1047,7 @@ class PlotPanel(QFrame):
 
     def _on_window(self) -> None:
         self._window_s = _WINDOWS[self.window_box.currentIndex()][1]
+        self._follow_width = self._window_s
         self._dirty = True
 
     def _on_frame(self) -> None:
@@ -700,11 +1060,11 @@ class PlotPanel(QFrame):
         return self._view == "live" and self._follow_x and not self._hold
 
     def _advance_live_range(self) -> tuple[float, float]:
-        latest = self._latest_t()
+        latest = self._latest_live_t()
         elapsed = time.monotonic() - self._live_time_origin
         # Advance between samples, then stop scrolling if feedback stalls.
-        end = max(self._window_s, latest, min(elapsed, latest + _LIVE_SCROLL_GRACE_S))
-        start = end - self._window_s
+        end = max(self._follow_width, latest, min(elapsed, latest + _LIVE_SCROLL_GRACE_S))
+        start = end - self._follow_width
         if self._master().viewRange()[0] != [start, end]:
             self._set_x_range(start, end)
         return start, end
@@ -722,6 +1082,7 @@ class PlotPanel(QFrame):
 
     def _sync_plot_actions(self) -> None:
         """Toggle button labels describe the next action, not the current state."""
+        self.hold_button.setEnabled(self._history is None)
         self.hold_button.setText("开始" if self._hold else "暂停")
         button_icon(self.hold_button, "play" if self._hold else "pause")
         self.hold_button.setToolTip("当前已暂停，点击开始绘图" if self._hold else "当前正在绘图，点击暂停绘图")
@@ -740,7 +1101,7 @@ class PlotPanel(QFrame):
     def _flash(self, button: QPushButton) -> None:
         button.setProperty("flash", True)
         _repolish(button)
-        QTimer.singleShot(180, lambda target=button: self._unflash(target))
+        QTimer.singleShot(180, button, lambda: self._unflash(button))
 
     def _unflash(self, button: QPushButton) -> None:
         button.setProperty("flash", False)
@@ -749,6 +1110,7 @@ class PlotPanel(QFrame):
     def _toggle_y(self) -> None:
         self._flash(self.y_button)
         if self._y_mode == "fit":
+            self._manual_y_ranges = self._current_y_ranges()
             self._y_mode = "manual"
         else:
             self._y_mode = "fit"
@@ -764,6 +1126,7 @@ class PlotPanel(QFrame):
         self._dirty = False
         self._navigation_dirty = False
         visible = tuple(key for key, *_rest in CHANNELS if self.checks[key].isChecked())
+        prior_signature = self._scene
         signature = (self._layout_mode, visible)
         if signature != self._scene:
             prior_range = self._master().viewRange()[0] if self._plots else (0, self._window_s)
@@ -787,30 +1150,90 @@ class PlotPanel(QFrame):
         else:
             x0, x1 = self._master().viewRange()[0]
             x0 = max(0.0, x0)
+        self._apply_time_unit(x1 - x0)
+        self._align_stack_axes()
+        self._apply_grid()
+        if self._history is not None:
+            if signature != prior_signature:
+                self._render_history(self._history_plot)
+            self._request_history_view(x0, x1)
+            self._update_cursor_marks()
+            return
         span = self._display_span(max(0.0, x0 - 0.05), x1 + 0.05)
         times = None if span is None else span[0]
+        extrema = {}
         for key, curve in self.curves.items():
             if key not in visible or span is None:
                 curve.setData([], [])
                 curve.hide()
                 continue
+            raw = span[1][key]
+            inside = raw[(times >= x0) & (times <= x1) & np.isfinite(raw)]
+            if len(inside):
+                extrema[key] = float(inside.min()), float(inside.max())
+            x, y = records.reduce_live(times, raw, max(64, round(self._master().width())), self.sample_hz.value())
             curve.show()
-            curve.setData(times, span[1][key], connect="finite")
-        self._apply_time_unit(x1 - x0)
-        self._apply_y(visible, span)
-        self._align_stack_axes()
-        self._apply_grid()
+            curve.setData(x, y, connect="finite")
+        self._apply_y(visible, extrema)
         self._update_cursor_marks()
         self._update_measure()
 
+    def _request_history_view(self, low, high):
+        info = self._history
+        cache = self._history_cache
+        pixels = max(64, round(self._master().width() / 32) * 32)
+        if self._history_refine.isActive():
+            pixels = max(64, pixels // 2)
+        key = "view", info, low, high, pixels
+        self._tasks.query("view", key, lambda cancel: records.query_view(info, (low, high), pixels, cancel=cancel, cache=cache),
+                          self._render_history)
+
+    def _request_history_refinement(self):
+        if self._history is not None:
+            self._navigation_dirty = True
+
+    def _render_history(self, data):
+        self._history_plot = data
+        visible = [key for key, *_rest in self._visible_channels()]
+        for key, curve in self.curves.items():
+            arrays = data.curves.get(key) if data is not None and key in visible else None
+            if arrays is not None:
+                curve.setData(*arrays, connect="finite")
+            else:
+                curve.setData([], [])
+            curve.setVisible(arrays is not None)
+        self._apply_y(visible, data.extrema if data is not None else None)
+        self._update_cursor_marks()
+
     def _build_scene(self, visible: list[str]) -> None:
+        self._dispose_scene()
+        if self._layout_mode == "stack":
+            self._build_stack(visible)
+        else:
+            plot = self._make_plot(show_time=True)
+            self.canvas.addItem(plot, 0, 0)
+            self._plots.append(plot)
+            self._place_overlay(plot, visible)
+        self._install_cursors()
+        self._install_cursor_marks()
+        self._master().sigResized.connect(self._sync_views)
+        self._master().sigXRangeChanged.connect(self._sync_navigator_range)
+        self._sync_views()
+
+    def _dispose_scene(self) -> None:
         self._cursor_measure_timer.stop()
-        self._discard_scene_extras()
+        if self._plots:
+            self._master().sigResized.disconnect(self._sync_views)
+            self._master().sigXRangeChanged.disconnect(self._sync_navigator_range)
         for curve in self.curves.values():
             host = curve.getViewBox()
             if host is not None:
                 host.removeItem(curve)
+        self._discard_scene_extras()
+        old_plots = self._plots
         self.canvas.clear()
+        for plot in old_plots:
+            plot.deleteLater()
         self._plots = []
         self._views = []
         self._extras = []
@@ -822,37 +1245,28 @@ class PlotPanel(QFrame):
         self._cursor_spans = []
         self._cursor_deltas = []
         self._value_deltas = {}
-        if self._layout_mode == "stack":
-            keys = visible or ["voltage_v"]
-            for row, key in enumerate(keys):
-                plot = self._make_plot(show_time=row == len(keys) - 1)
-                meta = _meta(key)
-                left = plot.getAxis("left")
-                left.enableAutoSIPrefix(False)
-                left.setLabel(meta[1], units=meta[4], color=meta[2])
-                left.setPen(pg.mkPen(meta[2]))
-                _pin_grid(left)
-                plot.hideAxis("right")
-                self.canvas.addItem(plot, row, 0)
-                self._plots.append(plot)
-                self._views.append(plot.vb)
-                if key in visible:
-                    self._move_curve(key, plot.vb)
-                if row:
-                    plot.setXLink(self._plots[0])
-            self._align_stack_axes()
-            QTimer.singleShot(0, self._align_stack_axes)
-        else:
-            plot = self._make_plot(show_time=True)
-            self.canvas.addItem(plot, 0, 0)
+
+    def _build_stack(self, visible: list[str]) -> None:
+        keys = visible or ["voltage_v"]
+        for row, key in enumerate(keys):
+            plot = self._make_plot(show_time=row == len(keys) - 1)
+            meta = _meta(key)
+            color = self._trace_styles[key][0]
+            left = plot.getAxis("left")
+            left.enableAutoSIPrefix(False)
+            left.setLabel(meta[1], units=meta[4], color=color)
+            left.setPen(pg.mkPen(color))
+            _pin_grid(left)
+            plot.hideAxis("right")
+            self.canvas.addItem(plot, row, 0)
             self._plots.append(plot)
-            self._place_overlay(plot, visible)
-        self._install_cursors()
-        self._install_cursor_marks()
-        if self._plots:
-            self._master().sigResized.connect(self._sync_views)
-            self._master().sigXRangeChanged.connect(self._sync_navigator_range)
-            self._sync_views()
+            self._views.append(plot.vb)
+            if key in visible:
+                self._move_curve(key, plot.vb)
+            if row:
+                plot.setXLink(self._plots[0])
+        self._align_stack_axes()
+        QTimer.singleShot(0, self, self._align_stack_axes)
 
     def _place_overlay(self, plot: pg.PlotItem, visible: list[str]) -> None:
         if not visible:
@@ -863,10 +1277,11 @@ class PlotPanel(QFrame):
         self._move_curve(visible[0], plot.vb)
         self._views = [plot.vb]
         meta = _meta(visible[0])
+        color = self._trace_styles[visible[0]][0]
         left = plot.getAxis("left")
         left.enableAutoSIPrefix(False)
-        left.setLabel(meta[1], units=meta[4], color=meta[2])
-        left.setPen(pg.mkPen(meta[2]))
+        left.setLabel(meta[1], units=meta[4], color=color)
+        left.setPen(pg.mkPen(color))
         _pin_grid(left)
         if len(visible) == 1:
             plot.hideAxis("right")
@@ -883,21 +1298,23 @@ class PlotPanel(QFrame):
         self._move_curve(visible[1], right_view)
         self._views.append(right_view)
         second = _meta(visible[1])
+        color = self._trace_styles[visible[1]][0]
         right = plot.getAxis("right")
         right.enableAutoSIPrefix(False)
         right.setGrid(False)
-        right.setLabel(second[1], units=second[4], color=second[2])
-        right.setPen(pg.mkPen(second[2]))
+        right.setLabel(second[1], units=second[4], color=color)
+        right.setPen(pg.mkPen(color))
         _fit_right_axis(right)
         for column, key in enumerate(visible[2:], start=3):
             axis = QuantityAxis("right")
             view = pg.ViewBox()
             meta = _meta(key)
+            color = self._trace_styles[key][0]
             axis.enableAutoSIPrefix(False)
             axis.setGrid(False)
             axis.setTextPen(pg.mkPen(colors()["axis_text"]))
-            axis.setLabel(meta[1], units=meta[4], color=meta[2])
-            axis.setPen(pg.mkPen(meta[2]))
+            axis.setLabel(meta[1], units=meta[4], color=color)
+            axis.setPen(pg.mkPen(color))
             _fit_right_axis(axis)
             plot.layout.addItem(axis, 2, column)
             plot.scene().addItem(view)
@@ -910,7 +1327,7 @@ class PlotPanel(QFrame):
             self._extras.append((axis, view))
             self._views.append(view)
             self._move_curve(key, view)
-        QTimer.singleShot(0, self._fit_right_axes)
+        QTimer.singleShot(0, self, self._fit_right_axes)
 
     def _discard_scene_extras(self) -> None:
         """勾选通道会重建画面。先拆掉直接挂在场景上的光标饰物和叠加视图，避免旧交点留下来。"""
@@ -921,11 +1338,18 @@ class PlotPanel(QFrame):
         extras.extend([*self._c1, *self._c2])
         extras.extend(delta for _host, delta in self._cursor_deltas)
         extras.extend(self._value_deltas.values())
-        extras.extend(view for view in self._views[1:])
-        extras.extend(view for _axis, view in self._extras)
+        extras.extend(self._cursor_marks.values())
+        extras.extend(self._cursor_tags.values())
+        extras.extend(self._cursor_spans)
+        plot_views = {plot.vb for plot in self._plots}
+        for view in self._views:
+            view.setXLink(None)
+            if view not in plot_views:
+                extras.append(view)
         for item in extras:
             if item.scene() is scene:
                 scene.removeItem(item)
+            item.deleteLater()
 
     def _align_stack_axes(self) -> None:
         """左轴标题长短不同，绘图区起点会错开。收成同一宽度后竖线对齐。"""
@@ -1009,7 +1433,7 @@ class PlotPanel(QFrame):
                 view = self.curves[key].getViewBox()
                 if view is None:
                     continue
-                color = _meta(key)[2]
+                color = self._trace_styles[key][0]
                 mark = pg.ScatterPlotItem(
                     size=8,
                     symbol="o",
@@ -1028,6 +1452,7 @@ class PlotPanel(QFrame):
         self._update_cursor_marks()
 
     def _update_cursor_marks(self) -> None:
+        self._request_history_cursors()
         if not self._cursors_visible:
             for item in [*self._c1, *self._c2, *self._cursor_marks.values(),
                          *self._cursor_tags.values(), *self._cursor_spans, *self._value_deltas.values(),
@@ -1053,7 +1478,8 @@ class PlotPanel(QFrame):
             mark.show()
             if tag is not None:
                 tag.setPos(point[0], point[1])
-                tag.set_reading(f"C{kind + 1}  {_format_quantity(point[1], _meta(key)[4])}", _meta(key)[2])
+                value = _format_quantity(point[1], _meta(key)[4])
+                tag.set_reading(f"C{kind + 1}  {value}", self._trace_styles[key][0])
                 view = self.curves[key].getViewBox()
                 anchor = _view_scene(view, *point)
                 bounds = view.sceneBoundingRect().adjusted(4, 4, -4, -48)
@@ -1187,10 +1613,11 @@ class PlotPanel(QFrame):
         count = self._active_count()
         if count == 0:
             return None
-        if key not in (self._hist if self._view == "history" else self._series):
+        if self._history is not None:
+            value = self._history_points.get(target, {}).get(key)
+            return (target, float(value)) if value is not None else None
+        if key not in self._series:
             return None
-        if self._view == "history":
-            return _interp_at(self._hist_t, self._hist[key], target)
         if self._count < _CAPACITY:
             return _interp_at(self._t[:count], self._series[key][:count], target)
         # Search the logical ring directly instead of copying every channel on each mouse move.
@@ -1208,6 +1635,22 @@ class PlotPanel(QFrame):
         right = (self._head + min(count - 1, low)) % _CAPACITY
         return _interp_at(np.array([self._t[left], self._t[right]]),
                           np.array([self._series[key][left], self._series[key][right]]), target)
+
+    def _request_history_cursors(self) -> None:
+        info = self._history
+        moments = tuple(self._cursor_xs)
+        if info is None or not self._cursors_visible or all(t in self._history_points for t in moments):
+            return
+
+        def display(points):
+            if tuple(self._cursor_xs) != moments:
+                return
+            self._history_points = dict(points)
+            self._cursor_xs = [stamp for stamp, _values in points]
+            self._refresh_cursor_lines()
+
+        self._tasks.query("cursor", ("cursor", info, moments),
+                          lambda _cancel: records.query_cursors(info, moments), display)
 
     def _sync_cursor(self, kind: int, line: CursorGuide) -> None:
         if self._syncing_cursor:
@@ -1239,7 +1682,8 @@ class PlotPanel(QFrame):
         self.measure.hide()
 
     def _visible_channels(self) -> list[tuple]:
-        return [item for item in CHANNELS if self.checks[item[0]].isChecked()]
+        return [(key, title, self._trace_styles[key][0], *rest)
+                for key, title, _color, *rest in CHANNELS if self.checks[key].isChecked()]
 
     def _on_plot_click(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1253,10 +1697,12 @@ class PlotPanel(QFrame):
             return
         if not event.double():
             return
-        sample = self._nearest(view.mapSceneToView(event.scenePos()).x())
-        if sample is None:
-            return
-        moment = sample["t"]
+        moment = view.mapSceneToView(event.scenePos()).x()
+        if self._history is None:
+            sample = self._nearest(moment)
+            if sample is None:
+                return
+            moment = sample["t"]
         if len(self._cursor_xs) < 2:
             self._cursor_xs.append(moment)
             chosen = len(self._cursor_xs) - 1
@@ -1292,18 +1738,12 @@ class PlotPanel(QFrame):
 
     def populate_plot_menu(self, menu: QMenu, shortcuts: bool = False) -> None:
         menu.clear()
-        def add(parent, text, callback, icon=None, checked=None, enabled=True):
-            action = parent.addAction(lucide_icon(icon), text) if icon else parent.addAction(text)
-            action.setEnabled(enabled)
-            if checked is not None:
-                action.setCheckable(True)
-                action.setChecked(checked)
-            action.triggered.connect(lambda value=False: callback(value))
-            return action
+        add = _plot_menu_action
         reset = add(menu, "重置视图", lambda _value: self.fit_button.click(), "refresh-cw")
         if shortcuts:
             reset.setShortcut("F7")
-        pause = add(menu, "暂停绘图", lambda _value: self.hold_button.click(), "pause", checked=self._hold)
+        pause = add(menu, "暂停绘图", lambda _value: self.hold_button.click(), "pause",
+                    checked=self._hold, enabled=self._history is None)
         if shortcuts:
             pause.setShortcut("F6")
         add(menu, "纵轴自动缩放", lambda _value: self.y_button.click(), "sliders-horizontal", checked=self._y_mode == "fit")
@@ -1324,20 +1764,25 @@ class PlotPanel(QFrame):
                 checked=self.window_box.currentIndex() == index)
         menu.addSeparator()
         cursors = menu.addMenu("测量游标")
+        self._populate_cursor_menu(cursors)
+        menu.addSeparator()
+        add(menu, "导出数据…", lambda _checked: self.export_data(), "download", enabled=self._active_count() > 0)
+        add(menu, "返回实时数据", lambda _checked: self.show_live(), "activity", enabled=self._view == "history")
+        add(menu, "清除曲线数据", lambda _checked: self.clear_button.click(), "brush", enabled=self._active_count() > 0)
+
+    def _populate_cursor_menu(self, cursors: QMenu) -> None:
+        add = _plot_menu_action
         add(cursors, "显示测量游标", self.set_cursors_visible, checked=self._cursors_visible)
         add(cursors, "定位 C1 / C2", lambda _checked: self.reset_cursors(), "scan", enabled=self._active_count() > 0)
         add(cursors, "复制测量结果", lambda _checked: self.copy_cursor_readings(), enabled=bool(self._cursor_xs))
         for index in range(len(self._cursor_xs)):
             add(cursors, f"删除 C{index + 1}", lambda _checked, i=index: self._delete_cursor(i), "trash")
         add(cursors, "删除全部游标", lambda _checked: self._delete_all_cursors(), "trash", enabled=bool(self._cursor_xs))
-        menu.addSeparator()
-        add(menu, "导出 CSV 数据…", lambda _checked: self.export_csv(), "download", enabled=self._active_count() > 0)
-        add(menu, "返回实时数据", lambda _checked: self.show_live(), "activity", enabled=self._view == "history")
-        add(menu, "清除曲线数据", lambda _checked: self.clear_button.click(), "brush", enabled=self._active_count() > 0)
 
     def set_grid_visible(self, visible: bool) -> None:
         self._grid_visible = bool(visible)
         self._apply_grid()
+        self._save_display_preferences()
 
     def set_cursors_visible(self, visible: bool) -> None:
         self._cursors_visible = bool(visible)
@@ -1347,11 +1792,11 @@ class PlotPanel(QFrame):
         count = self._active_count()
         if not count:
             return
-        if self._view == "history":
-            first, last = float(self._hist_t[0]), float(self._hist_t[-1])
+        if self._history is not None:
+            first, last = self._history.bounds
         else:
             first = float(self._t[0 if count < _CAPACITY else self._head])
-            last = self._latest_t()
+            last = self._latest_live_t()
         low, high = self._master().viewRange()[0]
         low, high = max(low, first), min(high, last)
         if high < low:
@@ -1362,6 +1807,9 @@ class PlotPanel(QFrame):
         self._refresh_cursor_lines()
 
     def copy_cursor_readings(self) -> None:
+        if self._history is not None and any(t not in self._history_points for t in self._cursor_xs):
+            self.record_message.emit("正在读取光标位置的原始采样。", "info")
+            return
         rows = []
         for index, moment in enumerate(self._cursor_xs):
             values = [f"C{index + 1}", f"时间 {moment:.3f} s"]
@@ -1409,10 +1857,6 @@ class PlotPanel(QFrame):
         return None
 
     def eventFilter(self, watched, event) -> bool:
-        if event.type() == QEvent.Type.ToolTip and watched is self.canvas.viewport():
-            if not any(item.toolTip() for item in self.canvas.items(event.pos())):
-                QToolTip.showText(event.globalPos(), watched.toolTip(), watched, watched.rect())
-                return True
         if watched is self.canvas and event.type() == QEvent.Type.KeyPress:
             if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self._selected_cursor is not None:
                 self._delete_cursor(self._selected_cursor)
@@ -1478,7 +1922,11 @@ class PlotPanel(QFrame):
             return
         factor = 0.85 ** steps
         anchor = view.mapSceneToView(event.scenePos()).x()
-        span = max(MIN_TIME_SPAN, min(24 * 3600, (right - left) * factor))
+        max_span = max(24 * 3600, right - left)
+        if self._history is not None:
+            first, last = self._history.bounds
+            max_span = max(max_span, last - first)
+        span = max(MIN_TIME_SPAN, min(max_span, (right - left) * factor))
         rel = (anchor - left) / max(right - left, 1e-12)
         new_left = max(0.0, anchor - rel * span)
         self._navigate_x(new_left, new_left + span)
@@ -1489,6 +1937,8 @@ class PlotPanel(QFrame):
             return
         self._follow_x = False
         self._navigation_dirty = True
+        if self._history is not None:
+            self._history_refine.start()
         self._sync_navigator()
 
     def _navigate_x(self, start: float, end: float) -> None:
@@ -1498,8 +1948,8 @@ class PlotPanel(QFrame):
     def _navigation_bounds(self) -> tuple[float, float] | None:
         if not self._active_count():
             return None
-        if self._view == "history":
-            first, last = float(self._hist_t[0]), float(self._hist_t[-1])
+        if self._history is not None:
+            first, last = self._history.bounds
         else:
             first = float(self._t[0 if self._count < _CAPACITY else self._head])
             last = self._latest_live_t()
@@ -1514,7 +1964,7 @@ class PlotPanel(QFrame):
         bounds = self._navigation_bounds()
         following = bounds is not None and self._follows_live()
         can_return = self._view == "history" or (bounds is not None and not following)
-        self.navigator.set_state(bounds, can_return, following)
+        self.navigator.set_state(bounds, can_return, following, offline=self._history is not None)
         self._sync_navigator_range()
         return bounds
 
@@ -1524,12 +1974,27 @@ class PlotPanel(QFrame):
     def _update_navigator_preview(self) -> None:
         bounds = self._navigation_bounds()
         track = self.navigator.track
+        if self._history is not None:
+            info = self._history
+            cache = self._history_cache
+            pixels = min(650, max(128, track.width() // 2))
+            visible = self._visible_channels()
+
+            def preview(data):
+                track.set_curves([(color, *data.curves[key]) for key, _title, color, *_rest in self._visible_channels()])
+
+            self._tasks.query("preview", ("preview", info, pixels, tuple((item[0], item[2]) for item in visible)),
+                              lambda cancel: records.query_view(info, info.bounds, pixels, overview=True, cancel=cancel, cache=cache),
+                              preview)
+            return
         span = self._display_span(*bounds) if bounds is not None else None
         if span is None:
-            track.set_preview(np.empty(0), [])
+            track.set_curves([])
             return
         times, series = span
-        track.set_preview(times, [(color, series[key]) for key, _title, color, *_rest in self._visible_channels()])
+        pixels = max(64, min(650, track.width() // 2))
+        track.set_curves([(color, *records.reduce_live(times, series[key], pixels, self.sample_hz.value()))
+                          for key, _title, color, *_rest in self._visible_channels()])
 
     def _set_x_range(self, start: float, end: float) -> None:
         if not self._plots:
@@ -1544,7 +2009,7 @@ class PlotPanel(QFrame):
         unit = "h" if span >= 3600 else "min" if span >= 60 else "s"
         for plot in self._plots:
             axis = plot.getAxis("bottom")
-            if axis.isVisible():
+            if axis.isVisible() and axis.labelUnits != unit:
                 axis.setLabel("时间", units=unit)
 
     def _apply_grid(self) -> None:
@@ -1565,24 +2030,27 @@ class PlotPanel(QFrame):
             if right.grid is not False:
                 right.setGrid(False)
 
-    def _apply_y(self, visible: tuple[str, ...] | list[str], span) -> None:
-        if self._y_mode == "manual" or not self._views:
+    def _apply_y(self, visible: tuple[str, ...] | list[str], extrema) -> None:
+        if self._y_mode == "manual":
+            for key, view in zip(visible, self._views):
+                bounds = self._manual_y_ranges.get(key)
+                if bounds is not None and tuple(view.viewRange()[1]) != bounds:
+                    view.setYRange(*bounds, padding=0)
             return
         now = time.monotonic()
         for key, view in zip(visible, self._views):
-            chosen = None if span is None else span[1].get(key)
-            if chosen is None or len(chosen) == 0:
+            chosen = None if extrema is None else extrema.get(key)
+            if chosen is None:
                 low, high = _meta(key)[6]
                 view.setYRange(low, high, padding=0)
                 continue
-            low = float(np.min(chosen))
-            high = float(np.max(chosen))
+            low, high = chosen
             pad = max(0.01, (high - low) * 0.08)
             if high == low:
                 pad = max(abs(high) * 0.05, 0.01)
             want_lo, want_hi = low - pad, high + pad
             shown = self._y_limits.get(key)
-            if shown is None:
+            if shown is None or self._history is not None:
                 lo, hi, stamp = want_lo, want_hi, now
             else:
                 lo, hi, stamp = shown
@@ -1612,6 +2080,8 @@ class PlotPanel(QFrame):
 
     def _sync_views(self) -> None:
         self._align_toolbar()
+        if self._history is not None:
+            self._navigation_dirty = True
         if not self._plots or self._layout_mode != "overlay":
             return
         rect = self._plots[0].vb.sceneBoundingRect()
@@ -1619,23 +2089,15 @@ class PlotPanel(QFrame):
             view.setGeometry(rect)
             view.linkedViewChanged(self._plots[0].vb, view.XAxis)
 
-    def _latest_t(self) -> float:
-        if self._view == "history":
-            return 0.0 if len(self._hist_t) == 0 else float(self._hist_t[-1])
-        return self._latest_live_t()
-
     def _latest_live_t(self) -> float:
         if self._count == 0:
             return 0.0
         return float(self._t[(self._head - 1) % _CAPACITY])
 
     def _active_count(self) -> int:
-        return len(self._hist_t) if self._view == "history" else self._count
+        return self._history.count if self._history is not None else self._count
 
     def _active_rows(self):
-        if self._view == "history":
-            order = np.arange(len(self._hist_t))
-            return self._hist_t, self._hist, self._hist_cc, self._hist_on, order
         return self._t, self._series, self._cc, self._on, self._order()
 
     def _order(self) -> np.ndarray:
@@ -1644,7 +2106,7 @@ class PlotPanel(QFrame):
         return np.concatenate((np.arange(self._head, _CAPACITY), np.arange(self._head)))
 
     def _display_span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
-        if self._view == "history" or self._paused_until is None:
+        if self._paused_until is None:
             return self._span(x0, x1)
         span = self._span(x0, min(x1, self._paused_until))
         if span is None:
@@ -1654,14 +2116,6 @@ class PlotPanel(QFrame):
         return (times[:end], {key: values[:end] for key, values in series.items()}) if end else None
 
     def _span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
-        if self._view == "history":
-            if len(self._hist_t) == 0:
-                return None
-            left = max(0, int(np.searchsorted(self._hist_t, x0, side="left")) - 1)
-            right = min(len(self._hist_t), int(np.searchsorted(self._hist_t, x1, side="right")) + 1)
-            if left >= right:
-                return None
-            return self._hist_t[left:right], {key: values[left:right] for key, values in self._hist.items()}
         if self._count == 0:
             return None
         pieces_t = []
@@ -1687,13 +2141,6 @@ class PlotPanel(QFrame):
             if chunks
         }
         return times, values
-
-    def _clear_history(self) -> None:
-        self._hist_t = np.empty(0, np.float64)
-        self._hist = {key: np.empty(0, np.float32) for key in _STORED}
-        self._hist_cc = np.empty(0, np.uint8)
-        self._hist_on = np.empty(0, np.uint8)
-
 
 def _pin_grid(axis) -> None:
     """网格刻度固定用浅色，避免横线跟着曲线的坐标轴颜色走。"""
@@ -1748,29 +2195,6 @@ def _left_axis_width(axis: pg.AxisItem) -> float:
 
 _CURSOR_RED = "#E5484D"
 _DELTA_TEXT = "#C47B00"
-
-
-@lru_cache(maxsize=1)
-def cursor_drag_pointer() -> QCursor:
-    """A horizontal move pointer with the hotspot between two vertical bars."""
-    pixmap = QPixmap(64, 64)
-    pixmap.setDevicePixelRatio(2)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    path = QPainterPath()
-    for points in (((3, 16), (11, 16)), ((7, 12), (3, 16), (7, 20)),
-                   ((21, 16), (29, 16)), ((25, 12), (29, 16), (25, 20)),
-                   ((14, 8), (14, 24)), ((18, 8), (18, 24))):
-        path.moveTo(*points[0])
-        for point in points[1:]:
-            path.lineTo(*point)
-    for color, width in (("#181818", 2.8), ("#F4F7FB", 1.1)):
-        painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine,
-                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        painter.drawPath(path)
-    painter.end()
-    return QCursor(pixmap, 16, 16)
 
 
 def _view_scene(host: pg.ViewBox, x: float, y: float) -> QPointF:
@@ -1942,7 +2366,7 @@ class CursorGuide(pg.GraphicsObject):
         self._drag_offset = 0.0
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
         self.setAcceptHoverEvents(True)
-        self.setCursor(cursor_drag_pointer())
+        self.setCursor(Qt.CursorShape.SplitHCursor)
         self.setZValue(25)
         self.hide()
 
@@ -2008,8 +2432,7 @@ class CursorBadge(pg.GraphicsObject):
         self._drag_offset = 0.0
         self.setFlag(self.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
-        self.setCursor(cursor_drag_pointer())
-        self.setToolTip(f"拖动 {text} 移动光标")
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setZValue(40)
         self.hide()
 
@@ -2021,6 +2444,7 @@ class CursorBadge(pg.GraphicsObject):
             event.ignore()
             return
         self._drag_offset = self.pos().x() - event.scenePos().x()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
         self.selected.emit()
         event.accept()
 
@@ -2034,9 +2458,15 @@ class CursorBadge(pg.GraphicsObject):
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._drag_to(event.scenePos())
         self.drag_finished.emit()
         event.accept()
+
+    def sceneEvent(self, event) -> bool:
+        if event.type() == QEvent.Type.UngrabMouse:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        return super().sceneEvent(event)
 
     def paint(self, painter, *args) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -2059,7 +2489,7 @@ class CursorBadge(pg.GraphicsObject):
 
 
 class ValueTag(pg.GraphicsObject):
-    """交点旁的圆角数值框，显示两位小数及单位。"""
+    """交点旁的圆角数值框，显示数值及单位。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -2137,61 +2567,15 @@ def _repolish(widget: QWidget) -> None:
     widget.update()
 
 
-def _csv_title(title: str, unit: str) -> str:
-    return f"{title}（{unit}）"
+def _with_suffix(path: str, suffix: str) -> Path:
+    return Path(path if path.lower().endswith(suffix) else path + suffix)
 
 
-def _csv_field_map(fieldnames) -> dict[str, str]:
-    """列名对上数据键。带单位的「输出电压（V）」和旧文件里的「输出电压」都能认。"""
-    mapped = {}
-    for name in fieldnames:
-        label = name.strip()
-        bare = label.split("（", 1)[0] if label.endswith("）") and "（" in label else label
-        mapped[bare] = name
-    return mapped
-
-
-def _read_csv(path: str):
-    with open(path, newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None:
-            return None
-        fields = _csv_field_map(reader.fieldnames)
-        if "时间" not in fields:
-            return None
-        columns = {key: [] for _title, key, _unit in _CSV_FIELDS if key != "t"}
-        times = []
-        modes = []
-        outputs = []
-        for row in reader:
-            if len(times) >= _HISTORY_LIMIT:
-                break
-            try:
-                moment = float(row[fields["时间"]])
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(moment):
-                continue
-            times.append(moment)
-            for title, key, _unit in _CSV_FIELDS:
-                if key == "t" or title not in fields:
-                    continue
-                try:
-                    columns[key].append(float(row[fields[title]]))
-                except (TypeError, ValueError):
-                    columns[key].append(np.nan)
-            mode = row.get(fields.get("模式", ""), "")
-            output = row.get(fields.get("输出开关", ""), "")
-            modes.append(1 if mode == "恒流" else 0)
-            outputs.append(1 if output == "开" else 0)
-    if len(times) < 2 or len(columns.get("voltage_v", [])) != len(times) or len(columns.get("current_a", [])) != len(times):
-        return None
-    order = np.argsort(np.asarray(times, np.float64))
-    hist_t = np.asarray(times, np.float64)[order]
-    hist = {}
-    for key in _STORED:
-        values = columns.get(key, [np.nan] * len(times))
-        if len(values) != len(times):
-            values = [np.nan] * len(times)
-        hist[key] = np.asarray(values, np.float32)[order]
-    return hist_t, hist, np.asarray(modes, np.uint8)[order], np.asarray(outputs, np.uint8)[order]
+def _plot_menu_action(menu, text, callback, icon=None, checked=None, enabled=True):
+    action = menu.addAction(lucide_icon(icon), text) if icon else menu.addAction(text)
+    action.setEnabled(enabled)
+    if checked is not None:
+        action.setCheckable(True)
+        action.setChecked(checked)
+    action.triggered.connect(callback)
+    return action

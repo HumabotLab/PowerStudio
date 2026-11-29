@@ -8,6 +8,8 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QPalette
 _name = "dark"
 
+INPUT_VOLTAGE_COLOR = "#A78BFA"
+
 # 只替换界面结构色。按钮蓝、危险红、曲线色不在这里改。
 _LIGHT_HEX = (
     ("#67C9F3", "#007ACC"),
@@ -28,6 +30,15 @@ _LIGHT_HEX = (
     ("#CCCCCC", "#3B3B3B"),
     ("#3DDC97", "#0E7A45"),
     ("#F5A524", "#B86E00"),
+    ("#17191D", "#F5F7FA"),
+    ("#1D2025", "#F0F3F7"),
+    ("#23272D", "#FFFFFF"),
+    ("#292D34", "#FAFBFD"),
+    ("#373C45", "#CFD6E0"),
+    ("#434953", "#D0D7E2"),
+    ("#4D535E", "#AEBAC9"),
+    ("#EEF1F5", "#222B36"),
+    ("#AAB2BE", "#566576"),
 )
 
 _DARK = {
@@ -39,8 +50,13 @@ _DARK = {
     "plot_fg": "#CCCCCC",
     "axis": "#2C3340",
     "axis_text": "#9AA3B2",
+    "navigator_track": "#2C3036",
+    "navigator_selection": "#5D8FAC",
+    "export_axis": "#969FA9",
     "cursor": "background: #22262E; color: #E8EAED; border: 1px solid #343A46; padding: 4px 8px;",
-    "sequence_active": "#04395E",
+    "sequence_active": "#173028",
+    "sequence_grid": "#2B2B2B",
+    "sequence_column_grid": "#3C3C3C",
     "sequence_idle": "#181818",
     "tick_border": "#CCCCCC",
     "tick_fill": "#1F1F1F",
@@ -59,8 +75,13 @@ _LIGHT = {
     "plot_fg": "#3B3B3B",
     "axis": "#D0D0D0",
     "axis_text": "#6E6E6E",
+    "navigator_track": "#DDE2E8",
+    "navigator_selection": "#709BBE",
+    "export_axis": "#667386",
     "cursor": "background: #F3F3F3; color: #3B3B3B; border: 1px solid #CECECE; padding: 4px 8px;",
-    "sequence_active": "#CCE8FF",
+    "sequence_active": "#E5F6EE",
+    "sequence_grid": "#E5E5E5",
+    "sequence_column_grid": "#CECECE",
     "sequence_idle": "#F3F3F3",
     "tick_border": "#3B3B3B",
     "tick_fill": "#FFFFFF",

@@ -9,9 +9,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QSplitter
 
-from app.panels.plot_panel import PlotPanel, Sample, _format_quantity, _CURSOR_RED, cursor_drag_pointer
+from app.panels.plot_panel import PlotPanel, Sample, _format_quantity, _CURSOR_RED
 
 
 @pytest.fixture
@@ -107,11 +107,14 @@ def test_badge_drag_updates_linked_cursors_and_measurements(rendered_panel, mode
     expected = host.mapSceneToView(badge.pos() + QPointF(120, 0)).x()
     viewport = panel.canvas.viewport()
     QTest.mouseMove(viewport, start)
+    assert badge.cursor().shape() == Qt.CursorShape.OpenHandCursor
     QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+    assert badge.cursor().shape() == Qt.CursorShape.ClosedHandCursor
     QTest.mouseMove(viewport, end, delay=30)
     application.processEvents()
     assert panel._cursor_xs[kind] == pytest.approx(expected, abs=0.03)
     QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
+    assert badge.cursor().shape() == Qt.CursorShape.OpenHandCursor
     application.processEvents()
     assert len(panel._cursor_xs) == 2
     assert panel._selected_cursor == kind
@@ -194,8 +197,13 @@ def test_stacked_cursors_have_one_red_badge_and_one_continuous_guide(rendered_pa
         assert guide.isVisible()
         assert guide.pos().y() == pytest.approx(top)
         assert guide._height == pytest.approx(bottom - top)
-        assert not guide.cursor().pixmap().isNull()
-    assert cursor_drag_pointer().hotSpot() == QPoint(16, 16)
+        assert guide.cursor().shape() == Qt.CursorShape.SplitHCursor
+    divider = QSplitter(Qt.Orientation.Horizontal)
+    divider.addWidget(QSplitter())
+    divider.addWidget(QSplitter())
+    assert panel._c1[0].cursor().shape() == divider.handle(1).cursor().shape()
+    assert all(badge.cursor().shape() == Qt.CursorShape.OpenHandCursor
+               for _host, badge, _kind in panel._cursor_badges)
 
     guide = panel._c1[0]
     gap = (panel._plots[0].vb.sceneBoundingRect().bottom() + panel._plots[1].vb.sceneBoundingRect().top()) / 2
@@ -249,22 +257,53 @@ def test_sampling_rate_dropdown_has_five_working_presets(rendered_panel):
     assert changes == [20, 30, 40, 50, 10]
 
 
-def test_more_menu_opens_with_only_disabled_placeholders(rendered_panel):
+def test_more_menu_applies_settings_and_exports_a_collision_safe_png(rendered_panel, monkeypatch, tmp_path):
+    import app.panels.plot_panel as plot_module
+
     application, panel = rendered_panel
     settle(application, panel)
-    actions = panel.more_menu.actions()
-    assert len(actions) == 5
-    assert [action.text().split("（")[0] for action in actions] == [
-        "导出数据", "保存曲线截图", "曲线设置", "游标设置", "高级显示设置",
-    ]
-    assert all(not action.isEnabled() for action in actions)
     QTest.mouseClick(panel.more_button, Qt.MouseButton.LeftButton, pos=panel.more_button.rect().center())
     application.processEvents()
     assert panel.more_menu.isVisible()
     more_position = panel.more_button.mapTo(panel._toolbar, QPoint())
     clear_position = panel.clear_button.mapTo(panel._toolbar, QPoint())
     assert more_position.x() > clear_position.x() + panel.clear_button.width()
+    actions = {action.text(): action for action in panel.more_menu.actions()}
+    assert set(actions) == {"导出数据…", "保存曲线截图（PNG）…", "曲线外观…", "测量游标"}
+    assert all(action.isEnabled() for action in actions.values())
     panel.more_menu.hide()
+    appearance = {"channels": {"voltage_v": ("#cc8844", 2.5)}, "grid": False}
+    monkeypatch.setattr(plot_module, "choose_appearance", lambda *args: appearance)
+    actions["曲线外观…"].trigger()
+    pen = panel.curves["voltage_v"].opts["pen"]
+    assert pen.color().name() == "#cc8844" and pen.widthF() == 2.5
+    assert not panel._grid_visible
+    panel.apply_display_preferences({"precision": 6})
+    assert panel._plots[0].getAxis("left").tickStrings([5.02], 1, .01) == ["5.02"]
+    y_range = list(panel._master().viewRange()[1])
+    panel.y_button.click()
+    panel._navigate_x(60, 140)
+    panel._on_frame()
+    time_axis = panel._plots[0].getAxis("bottom")
+    assert time_axis.labelUnits == "min"
+    assert time_axis.tickStrings([60, 120], 1, 8) == ["1.00", "2.00"]
+    panel.layout_box.setCurrentIndex(1)
+    assert panel._master().viewRange()[1] == y_range
+
+    target = tmp_path / "chart.png"
+    target.write_bytes(b"original")
+
+    def select_output(_parent, _title, default, *_rest):
+        assert default.startswith("PowerStudio-") and default.endswith(".png")
+        return str(target), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", select_output)
+    actions["保存曲线截图（PNG）…"].trigger()
+    deadline = time.monotonic() + 5
+    while panel._tasks.busy and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert target.read_bytes() == b"original"
+    assert (tmp_path / "chart-02.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
 @pytest.mark.parametrize("mode", ["overlay", "stack"])
@@ -421,7 +460,7 @@ def test_chart_menu_has_measurement_actions_and_no_plotting_internals(rendered_p
     menu = QMenu()
     panel.populate_plot_menu(menu)
     items = {action.text(): action for action in menu.actions()}
-    assert {"重置视图", "暂停绘图", "纵轴自动缩放", "曲线布局", "显示曲线", "显示网格", "测量游标", "导出 CSV 数据…"} <= items.keys()
+    assert {"重置视图", "暂停绘图", "纵轴自动缩放", "曲线布局", "显示曲线", "显示网格", "测量游标", "导出数据…"} <= items.keys()
     assert not {"X axis", "Y axis", "Mouse Mode", "View All", "Export...", "Delete"} & items.keys()
     items["显示网格"].trigger()
     assert panel._grid_visible is False

@@ -7,6 +7,7 @@ from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import QMenuBar, QMessageBox
 
 from app.icons import lucide_icon
+from app.panels.sequence_panel import KIND_WAIT
 
 
 def _action(menu, text, callback, shortcut=None, icon=None):
@@ -31,12 +32,26 @@ def install_menu(window) -> QMenuBar:
     bar._app_menus = menus
     bar._app_menu_actions = [menu.menuAction() for menu in menus.values()]
     file_menu = menus["文件"]
-    _action(file_menu, "打开 CSV 数据…", window.plot.load_csv, "Ctrl+O", "list")
-    export = _action(file_menu, "导出 CSV 数据…", window.plot.export_csv, "Ctrl+S", "download")
+    _action(file_menu, "打开…", window.plot.open_file, "Ctrl+O", "list")
+    save = _action(file_menu, "保存", window.plot.save_file, "Ctrl+S", "download")
+    save_as = _action(file_menu, "另存为…", window.plot.save_record, "Ctrl+Shift+S")
+    export = file_menu.addMenu("导出")
+    _action(export, "导出数据…", window.plot.export_data, icon="download")
+    _action(export, "保存曲线截图（PNG）…", window.plot.save_plot_image, icon="image")
+    file_menu.addSeparator()
+    start = _action(file_menu, "开始记录…",
+                    lambda: window.plot.start_recording(f"AX PP330S · {window.connection.selected_port()}"), icon="activity")
+    stop = _action(file_menu, "结束记录", window.plot.stop_recording, icon="square")
     live = _action(file_menu, "返回实时数据", window.plot.show_live, icon="activity")
     def sync_file():
-        export.setEnabled(window.plot._active_count() > 0)
+        has_samples = window.plot._active_count() > 0
+        session = window.plot._recording
+        export.setEnabled(has_samples)
+        save.setEnabled(has_samples or session is not None)
+        save_as.setEnabled(has_samples)
         live.setEnabled(window.plot._view == "history")
+        start.setEnabled(session is None)
+        stop.setEnabled(session is not None and not session.stopping)
     window.plot.data_state_changed.connect(sync_file)
     file_menu.aboutToShow.connect(sync_file)
     sync_file()
@@ -89,6 +104,9 @@ def install_menu(window) -> QMenuBar:
 
     sequence_menu = menus["序列"]
     sequence = controls.sequence
+    for action in (sequence.add_group_action, sequence.rename_group_action, sequence.delete_group_action):
+        sequence_menu.addAction(action)
+    sequence_menu.addSeparator()
     sequence_actions = []
     for title, button, icon in (
         ("添加设定步骤", sequence.add_set_button, "circle-plus"),
@@ -103,6 +121,9 @@ def install_menu(window) -> QMenuBar:
             sequence_menu.addSeparator()
         action = _action(sequence_menu, title, button.click, icon=icon)
         sequence_actions.append((action, button))
+        if button is sequence.add_off_button:
+            wait = _action(sequence_menu, "添加延时等待步骤", lambda: sequence.add_step(KIND_WAIT), icon="clock")
+            sequence_actions.append((wait, sequence.add_set_button))
     sequence_menu.addSeparator()
     run = _action(sequence_menu, "运行选中步骤", sequence.run_button.click, icon="play")
     stop = _action(sequence_menu, "停止序列", sequence.stop_button.click, icon="square")
@@ -152,9 +173,9 @@ def install_menu(window) -> QMenuBar:
         "3. 开关输出使用控制页按钮或设备菜单。\n"
         "4. 曲线支持滚轮缩放时间轴、拖动平移、双击鼠标左键添加 C1/C2、拖动红线测量。\n"
         "5. 暂停绘图不改变设备输出；停止序列也不会自动关闭输出。\n"
-        "6. 文件菜单可打开 CSV 回放或导出数据，曲线菜单可返回实时数据。"))
+        "6. 文件菜单可开始或结束曲线记录，打开 .pslog 或 CSV，保存记录或导出原始数据和截图。"))
     _action(help_menu, "快捷键", lambda: QMessageBox.information(window, "快捷键",
-        "Ctrl+O：打开 CSV\nCtrl+S：导出 CSV\nF5：刷新端口\n"
+        "Ctrl+O 打开曲线数据\nCtrl+S 保存\nCtrl+Shift+S 另存为\nF5 刷新端口\n"
         "Ctrl+L：连接设备\nCtrl+Shift+L：断开设备\nF6：暂停/继续绘图\n"
         "F7：重置曲线视图\nCtrl+1…5：切换侧栏页面\nCtrl+B：显示/隐藏侧栏\n"
         "Ctrl+,：设置\nF11：全屏\nDelete：删除已选测量游标\n"

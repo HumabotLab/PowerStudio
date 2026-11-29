@@ -17,10 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.panels.sequence_panel import SequencePanel
-from app.icons import ActionButton, CONTROL_HEIGHT, LucideComboBox, button_icon, section_heading
+from app.panels.sequence_panel import SEQUENCE_CONTENT_WIDTH, SequencePanel
+from app.icons import ActionButton, LucideComboBox, button_icon, section_heading
 from app.widgets.fields import (
-    NUMBER_BOX_WIDTH,
     EngineeringField,
     ShutdownField,
     list_value_fields,
@@ -101,9 +100,8 @@ class ControlPanel(QWidget):
 
         self.list_box = QFrame()
         self.list_box.setObjectName("group")
-        self.list_box.setProperty("plain", True)
         list_layout = QVBoxLayout(self.list_box)
-        list_layout.setContentsMargins(4, 10, 4, 4)
+        list_layout.setContentsMargins(12, 10, 12, 12)
         list_layout.setSpacing(10)
         self.list_combo = LucideComboBox()
         self.list_combo.addItems([f"列表 {index}" for index in range(5)])
@@ -139,9 +137,6 @@ class ControlPanel(QWidget):
         list_layout.addWidget(self.write_list)
 
         self.sequence = SequencePanel()
-        for group in (self.sequence.block_group, self.sequence.action_group, self.sequence.loop_group):
-            group.setFixedWidth(PAGE_CONTENT_WIDTH)
-            self.sequence.layout().setAlignment(group, Qt.AlignmentFlag.AlignLeft)
         self.stack = QStackedWidget()
         control_widgets: list[QWidget] = [self.output_button]
         if connection_settings is not None:
@@ -151,7 +146,8 @@ class ControlPanel(QWidget):
         self.stack.addWidget(_page("控制", *control_widgets, icon="sliders-horizontal"))
         self.stack.addWidget(_page("保护", self.protect_box, self.actual_protect, icon="shield-check"))
         self.stack.addWidget(_page("参数列表", self.list_box, icon="list"))
-        self.stack.addWidget(_page("序列", self.sequence, fill=True, icon="layers", expand_last=True))
+        self.stack.addWidget(_page("序列", self.sequence, fill=True, icon="layers",
+                                   fixed_width=SEQUENCE_CONTENT_WIDTH, horizontal_scroll=True))
         self.setMinimumWidth(SIDEBAR_MIN_WIDTH)
         self.confirm_field = EngineeringField("确认电压", Command.VSET, 0, 30, 2, 0.01, "V", 12)
         self.confirm_field.edit.editingFinished.connect(self._emit_confirm)
@@ -404,31 +400,29 @@ def _empty_snapshot() -> dict:
 
 
 def _page(title: str, *widgets: QWidget, fill: bool = False, icon: str = "settings",
-          fixed_width: int | None = PAGE_CONTENT_WIDTH, expand_last: bool = False) -> QScrollArea:
+          fixed_width: int = PAGE_CONTENT_WIDTH, horizontal_scroll: bool = False) -> QScrollArea:
     body = QWidget()
     layout = QVBoxLayout(body)
     layout.setContentsMargins(12, 4, 12, 16)
     layout.setSpacing(10)
     heading = section_heading(title, icon, page=True)
-    if fixed_width is not None:
-        heading.setFixedWidth(fixed_width)
+    heading.setFixedWidth(fixed_width)
     layout.addWidget(heading, 0, Qt.AlignmentFlag.AlignLeft)
     for index, widget in enumerate(widgets):
         last = fill and index == len(widgets) - 1
-        if fixed_width is not None and not (last and expand_last):
-            widget.setFixedWidth(fixed_width)
-            if isinstance(widget, QLabel) and widget.wordWrap():
-                widget.setMinimumHeight(widget.heightForWidth(fixed_width))
-        if last:
-            layout.addWidget(widget, 1, Qt.AlignmentFlag(0) if expand_last else Qt.AlignmentFlag.AlignLeft)
-        else:
-            layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignLeft if fixed_width is not None else Qt.AlignmentFlag(0))
+        widget.setFixedWidth(fixed_width)
+        if isinstance(widget, QLabel) and widget.wordWrap():
+            widget.setMinimumHeight(widget.heightForWidth(fixed_width))
+        layout.addWidget(widget, 1 if last else 0, Qt.AlignmentFlag.AlignLeft)
     if not fill:
         layout.addStretch(1)
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if horizontal_scroll
+                                        else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    if horizontal_scroll:
+        scroll.horizontalScrollBar().setObjectName("sequenceHorizontalScroll")
     # Reserve the same gutter in every state, even when the page just fits.
     scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
     bar = scroll.verticalScrollBar()
@@ -460,9 +454,10 @@ def _choice_row(name: str, combo: QComboBox) -> QHBoxLayout:
 def _actual_module(title: str, rows: list[tuple[str, str]]) -> tuple[QFrame, ...]:
     frame = QFrame()
     frame.setObjectName("group")
+    frame.setProperty("appliedParameters", True)
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(12, 6, 12, 12)
-    layout.setSpacing(10)
+    layout.setContentsMargins(12, 6, 12, 11)
+    layout.setSpacing(6)
     layout.addWidget(section_heading(title, "circle-check"))
     values: list[QLabel] = []
     for name, unit in rows:
@@ -470,23 +465,14 @@ def _actual_module(title: str, rows: list[tuple[str, str]]) -> tuple[QFrame, ...
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(8)
-        caption = QLabel(name)
-        caption.setFixedWidth(84)
-        box = QFrame()
-        box.setObjectName("fieldBox")
-        box.setMinimumWidth(NUMBER_BOX_WIDTH)
-        box.setFixedHeight(CONTROL_HEIGHT)
         value = QLabel("—")
         value.setObjectName("actualValue")
         value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        box_layout = QHBoxLayout(box)
-        box_layout.setContentsMargins(8, 0, 8, 0)
-        box_layout.addWidget(value)
         unit_label = QLabel(unit)
         unit_label.setObjectName("unitLabel")
-        unit_label.setFixedWidth(24)
-        row_layout.addWidget(caption)
-        row_layout.addWidget(box, 1)
+        unit_label.setFixedWidth(20)
+        row_layout.addWidget(QLabel(name), 1)
+        row_layout.addWidget(value)
         row_layout.addWidget(unit_label)
         row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout.addWidget(row)

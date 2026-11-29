@@ -5,7 +5,7 @@ from functools import lru_cache
 from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import QIcon, QIconEngine, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QStyle, QStyleOptionButton, QStyleOptionToolButton,
                                QStylePainter, QToolButton, QWidget)
 
@@ -115,6 +115,18 @@ def paint_checkbox(painter: QPainter, rect, checked: bool, partial: bool = False
         paint_icon(painter, "minus", box.adjusted(4, 4, -4, -4), "accent")
 
 
+class FilledCheckBox(QCheckBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.isChecked():
+            option = QStyleOptionButton()
+            self.initStyleOption(option)
+            rect = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+            painter = QPainter(self)
+            paint_icon(painter, "check", QRectF(rect).adjusted(1, 1, -1, -1), "white")
+            painter.end()
+
+
 class LucideEngine(QIconEngine):
     def __init__(self, name: str, tone: str) -> None:
         super().__init__()
@@ -168,6 +180,30 @@ class IconView(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         paint_icon(painter, self.name, self.rect(), self.tone)
+        painter.end()
+
+
+class HelpIcon(QWidget):
+    """A quiet information glyph with hover help."""
+
+    def __init__(self, title: str, instructions: str) -> None:
+        super().__init__()
+        self.setFixedSize(22, 22)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(instructions)
+        self.setToolTip(f"{title}\n{instructions}")
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        paint_icon(painter, "info", QRectF(3, 3, 16, 16), "text" if self.underMouse() else "muted")
         painter.end()
 
 

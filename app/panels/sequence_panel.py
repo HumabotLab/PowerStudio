@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QLocale, QMimeData, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QLocale, QMimeData, QPoint, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QDrag, QPainter
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -14,7 +14,10 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QToolButton,
     QSizePolicy,
@@ -26,28 +29,34 @@ from PySide6.QtWidgets import (
 )
 
 from app.theme import colors
-from app.icons import (ActionButton, CHECKBOX_SIZE, CONTROL_HEIGHT, StepButton,
-                       button_icon, paint_checkbox, section_heading)
+from app.icons import (ActionButton, CHECKBOX_SIZE, CONTROL_HEIGHT, FilledCheckBox, IconView, LucideComboBox, StepButton,
+                       button_icon, lucide_icon, paint_checkbox, section_heading)
 
 KIND_SET = "set"
 KIND_ON = "on"
 KIND_OFF = "off"
+KIND_WAIT = "wait"
 
 KIND_LABELS = {
-    KIND_SET: "设定",
-    KIND_ON: "输出开",
-    KIND_OFF: "输出关",
+    KIND_SET: "参数设定",
+    KIND_ON: "开启输出",
+    KIND_OFF: "关闭输出",
+    KIND_WAIT: "延时等待",
 }
+KIND_ICONS = {KIND_SET: ("sliders-horizontal", "accent"), KIND_ON: ("power", "green"),
+              KIND_OFF: ("power", "#E5484D"), KIND_WAIT: ("clock", "amber")}
 
 # 协议：设定电压 0–30.00 V、设定电流 0–10.10 A，步进都是 0.01。
 V_MAX = 30.00
 I_MAX = 10.10
 V_STEP = 0.01
 I_STEP = 0.01
-# 时长是上位机保持时间，协议没有对应字段。步进 0.1 s。
+# 时长是上位机保持时间，协议没有对应字段。
 TIME_MAX = 99999.9
-TIME_STEP = 0.1
+TIME_STEP = 0.01
 ROW_MIME = "application/x-axpp-sequence-row"
+SEQUENCE_CONTENT_WIDTH = 490
+MAX_SEQUENCE_GROUPS = 100
 
 
 class SequencePanel(QWidget):
@@ -60,40 +69,84 @@ class SequencePanel(QWidget):
         self._rows: list[dict] = []
         self._running = False
         self._active_row: int | None = None
+        self._selected_row: int | None = None
         self._max_voltage = V_MAX
         self._max_current = I_MAX
+        self._sequence_index = 0
+        self._sequences = [([], 1, False, False) for _ in range(5)]
 
         self.add_set_button = _button("添加设定", "circle-plus")
         self.add_on_button = _button("打开输出", "play", "green")
         self.add_off_button = _button("关闭输出", "square")
         self.select_all_button = _button("全选", "square-check")
         self.select_none_button = _button("取消全选", "square-dashed")
-        self.delete_button = _button("删除选中", "trash")
+        self.delete_button = _button("删除", "trash")
         self.clear_button = _button("清空", "brush")
-        self.run_button = ActionButton("运行选中")
-        self.run_button.setObjectName("primaryAction")
-        button_icon(self.run_button, "play", "white", 19)
-        self.stop_button = _button("停止", "square")
+        self.run_button = _button("运行选中", "play", "white")
+        self.run_button.setObjectName("sequenceRun")
+        self.run_button.setToolTip("运行勾选的步骤")
+        self.stop_button = _button("停止", "square", "white")
+        self.stop_button.setObjectName("sequenceStop")
         self.stop_button.setEnabled(False)
-        for button in (
-            self.add_set_button,
-            self.add_on_button,
-            self.add_off_button,
-            self.select_all_button,
-            self.select_none_button,
-            self.delete_button,
-            self.clear_button,
-            self.run_button,
-            self.stop_button,
-        ):
-            button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            button.setMinimumWidth(106)
+        for button in (self.run_button, self.stop_button):
+            button.setFixedWidth(108)
+        for button in (self.add_set_button, self.add_on_button, self.add_off_button,
+                       self.select_all_button, self.select_none_button, self.clear_button):
+            button.setParent(self)
+            button.hide()
+
+        self.sequence_picker = LucideComboBox()
+        self.sequence_picker.setPlaceholderText("暂无序列组")
+        self.sequence_picker.addItems([f"序列 {index}" for index in range(len(self._sequences))])
+        self.sequence_picker.setCurrentIndex(self._sequence_index)
+        self.sequence_picker.setMaxVisibleItems(14)
+        self.sequence_picker.setFixedWidth(128)
+        self.sequence_picker.setAccessibleName("选择序列")
+        self.group_button = _button("", "ellipsis-vertical")
+        self.group_button.setToolTip("管理序列组（最多 100 组）")
+        self.group_button.setAccessibleName("管理序列组")
+        group_menu = QMenu(self.group_button)
+        self.add_group_action = group_menu.addAction(lucide_icon("plus"), "添加序列组")
+        self.rename_group_action = group_menu.addAction(lucide_icon("pencil"), "重命名当前组…")
+        self.delete_group_action = group_menu.addAction(lucide_icon("trash"), "删除当前组…")
+        self.group_button.setMenu(group_menu)
+        self.add_button = _button("添加步骤", "plus")
+        self.copy_button = _button("复制", "copy")
+        self.up_button = _button("", "arrow-up")
+        self.down_button = _button("", "arrow-down")
+        for button, label in ((self.add_button, "添加步骤"),
+                              (self.copy_button, "复制勾选的步骤"), (self.delete_button, "删除勾选的步骤"),
+                              (self.up_button, "上移步骤（表格选中行优先）"),
+                              (self.down_button, "下移步骤（表格选中行优先）")):
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+        for button in (self.group_button, self.up_button, self.down_button):
+            button.setFixedWidth(32)
+            button.setObjectName("sequenceIconAction")
+        self.add_button.setFixedWidth(92)
+        self.copy_button.setFixedWidth(66)
+        self.delete_button.setFixedWidth(66)
+        add_menu = QMenu(self.add_button)
+        for kind, label in KIND_LABELS.items():
+            icon, tone = KIND_ICONS[kind]
+            action = add_menu.addAction(lucide_icon(icon, tone), label)
+            action.triggered.connect(lambda _checked=False, step=kind: self.add_step(step))
+        self.add_button.setMenu(add_menu)
+
+        self.toolbar = QFrame()
+        self.toolbar.setObjectName("sequenceToolbar")
+        toolbar = QHBoxLayout(self.toolbar)
+        toolbar.setContentsMargins(5, 6, 5, 6)
+        toolbar.setSpacing(5)
+        toolbar.addWidget(self.sequence_picker)
+        for button in (self.group_button, self.add_button, self.copy_button,
+                       self.delete_button, self.up_button, self.down_button):
+            toolbar.addWidget(button)
+        toolbar.addStretch()
 
         self.loop_current = QLabel("0")
         self.loop_current.setObjectName("loopNow")
         self.loop_current.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.loop_current.setMinimumWidth(70)
-        self.loop_current.setFixedHeight(CONTROL_HEIGHT)
         self.loop_current.setToolTip("当前循环次数")
         self.loop_spin = LoopSpin()
         self.loop_spin.setObjectName("loopTotal")
@@ -104,60 +157,67 @@ class SequencePanel(QWidget):
         self.loop_spin.setLocale(QLocale.c())
         self.loop_spin.setToolTip("总循环次数，∞ 表示一直循环")
         self.loop_step = Stepper(self.loop_spin)
-        self.loop_step.setMinimumWidth(120)
-        self.loop_step.setFixedHeight(CONTROL_HEIGHT)
+        for control in (self.loop_current, self.loop_step):
+            control.setFixedSize(112, CONTROL_HEIGHT)
         slash = QLabel("/")
         slash.setObjectName("loopSlash")
         slash.setAlignment(Qt.AlignmentFlag.AlignCenter)
         slash.setFixedWidth(16)
 
-        self.block_group = _module(
-            "子序列功能块",
-            [self.add_set_button, self.add_on_button],
-            [self.add_off_button],
-        )
-        self.action_group = _module(
-            "功能块操作",
-            [self.select_all_button, self.select_none_button],
-            [self.delete_button, self.clear_button],
-        )
-        self.loop_group = _module(
-            "循环设定",
-            [self.loop_current, slash, self.loop_step],
-            [self.run_button, self.stop_button],
-        )
+        self.stop_output_on_completion = FilledCheckBox("执行完成后自动停止输出")
+        self.stop_on_output_loss = FilledCheckBox("输出异常关闭后停止序列")
+        self.stop_on_output_loss.setToolTip("输出从开启变为关闭且序列未主动关闭输出时停止运行")
+        self.loop_group = QFrame()
+        self.loop_group.setObjectName("sequenceSettings")
+        settings = QVBoxLayout(self.loop_group)
+        settings.setContentsMargins(12, 6, 12, 11)
+        settings.setSpacing(6)
+        settings.addWidget(section_heading("序列设置", "circle-check"))
+        separator = QFrame()
+        separator.setObjectName("sequenceDivider")
+        separator.setFixedHeight(1)
+        settings.addWidget(separator)
+        loop = QHBoxLayout()
+        loop.setSpacing(6)
+        loop.addWidget(QLabel("循环次数"))
+        for widget in (self.loop_current, slash, self.loop_step):
+            loop.addWidget(widget)
+        loop.addStretch()
+        settings.addLayout(loop)
+        settings.addWidget(self.stop_output_on_completion)
+        settings.addWidget(self.stop_on_output_loss)
         self.table = SequenceTable()
         self.table.setObjectName("sequenceTable")
-        self.table.setHorizontalHeaderLabels(["", "序号", "类型", "电压 (V)", "电流 (A)", "时长（s）", "操作"])
+        self.table.setHorizontalHeaderLabels(["", "序号", "类型", "电压 (V)", "电流 (A)", "时间 (s)", "操作"])
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.setShowGrid(False)
-        self.table.setAlternatingRowColors(True)
-        self.table.setMinimumHeight(190)
         self.table.horizontalHeader().setMinimumHeight(34)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalScrollBar().rangeChanged.connect(lambda *_: self.table.updateGeometry())
         header_view = self.table.horizontalHeader()
         header_view.setStretchLastSection(False)
-        for index in (3, 4, 5):
-            header_view.setSectionResizeMode(index, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 38)
-        self.table.setColumnWidth(1, 44)
-        self.table.setColumnWidth(2, 60)
-        self.table.setColumnWidth(3, 112)
-        self.table.setColumnWidth(4, 112)
-        self.table.setColumnWidth(5, 112)
-        self.table.setColumnWidth(6, 40)
+        header_view.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header_view.setMinimumSectionSize(28)
+        column_widths = (28, 40, 132, 62, 62, 68)
+        operations_width = SEQUENCE_CONTENT_WIDTH - 2 * self.table.frameWidth() - sum(column_widths)
+        for index, width in enumerate((*column_widths, operations_width)):
+            self.table.setColumnWidth(index, width)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
-        layout.addWidget(self.block_group)
-        layout.addWidget(self.action_group)
         layout.addWidget(self.loop_group)
-        layout.addWidget(self.table, 1)
-        self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        execution = QHBoxLayout()
+        execution.setSpacing(8)
+        execution.addWidget(self.run_button)
+        execution.addWidget(self.stop_button)
+        execution.addStretch()
+        layout.addLayout(execution)
+        layout.addWidget(self.toolbar)
+        layout.addWidget(self.table, 1, Qt.AlignmentFlag.AlignTop)
+        self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
 
         self.add_set_button.clicked.connect(lambda: self.add_step(KIND_SET))
         self.add_on_button.clicked.connect(lambda: self.add_step(KIND_ON))
@@ -166,16 +226,119 @@ class SequencePanel(QWidget):
         self.select_none_button.clicked.connect(lambda: self._set_all_checked(False))
         self.delete_button.clicked.connect(self.delete_checked)
         self.clear_button.clicked.connect(self.clear_rows)
+        self.sequence_picker.currentIndexChanged.connect(self._switch_sequence)
+        self.add_group_action.triggered.connect(self._add_sequence)
+        self.rename_group_action.triggered.connect(self._rename_sequence)
+        self.delete_group_action.triggered.connect(self._delete_sequence)
+        self.copy_button.clicked.connect(self._copy_checked)
+        self.up_button.clicked.connect(lambda: self._move_selection(-1))
+        self.down_button.clicked.connect(lambda: self._move_selection(1))
         self.run_button.clicked.connect(self.run_requested.emit)
         self.stop_button.clicked.connect(self.stop_requested.emit)
         self.loop_spin.valueChanged.connect(self._on_loop_edited)
         self.table.reordered.connect(self.move_step)
+        self.table.itemSelectionChanged.connect(self._update_table_selection)
         self.table.horizontalHeader().toggle_requested.connect(
             lambda: self._set_all_checked(not all(data["check"].isChecked() for data in self._rows))
         )
+        self._update_group_controls()
+        self._update_header()
+
+    def _switch_sequence(self, index: int) -> None:
+        if self._running:
+            with QSignalBlocker(self.sequence_picker):
+                self.sequence_picker.setCurrentIndex(self._sequence_index)
+            return
+        if self._sequence_index >= 0:
+            self._sequences[self._sequence_index] = (self._snapshot(), self.loop_count(),
+                                                     self.stop_output_on_completion.isChecked(),
+                                                     self.stop_on_output_loss.isChecked())
+        self._load_sequence(index)
+
+    def _load_sequence(self, index: int) -> None:
+        self._sequence_index = index
+        steps, loops, stop_output, stop_on_loss = self._sequences[index] if index >= 0 else ([], 1, False, False)
+        self._rebuild(steps)
+        self.loop_spin.setValue(loops)
+        self.set_loop_progress(0)
+        self.stop_output_on_completion.setChecked(stop_output)
+        self.stop_on_output_loss.setChecked(stop_on_loss)
+        self._update_group_controls()
+
+    def _add_sequence(self) -> None:
+        if self._running or len(self._sequences) >= MAX_SEQUENCE_GROUPS:
+            return
+        names = {self.sequence_picker.itemText(index) for index in range(self.sequence_picker.count())}
+        name = next(f"序列 {number}" for number in range(MAX_SEQUENCE_GROUPS) if f"序列 {number}" not in names)
+        self._sequences.append(([], 1, False, False))
+        self.sequence_picker.addItem(name)
+        self.sequence_picker.setCurrentIndex(len(self._sequences) - 1)
+
+    def _rename_sequence(self) -> None:
+        if self._running or self._sequence_index < 0:
+            return
+        name, confirmed = QInputDialog.getText(self, "重命名序列", "名称", text=self.sequence_picker.currentText())
+        if confirmed and name.strip():
+            self.sequence_picker.setItemText(self._sequence_index, name.strip()[:24])
+
+    def _delete_sequence(self) -> None:
+        index = self._sequence_index
+        if self._running or index < 0:
+            return
+        name = self.sequence_picker.currentText()
+        answer = QMessageBox.question(self, "删除序列组", f"删除「{name}」及其步骤和设置？",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                      QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._sequences.pop(index)
+        next_index = min(index, len(self._sequences) - 1)
+        with QSignalBlocker(self.sequence_picker):
+            self.sequence_picker.removeItem(index)
+            self.sequence_picker.setCurrentIndex(next_index)
+        self._load_sequence(next_index)
+
+    def _update_group_controls(self) -> None:
+        has_group = self._sequence_index >= 0
+        editable = has_group and not self._running
+        for control in (self.add_set_button, self.add_on_button, self.add_off_button,
+                        self.select_all_button, self.select_none_button, self.clear_button, self.run_button,
+                        self.add_button, self.loop_step, self.stop_output_on_completion, self.stop_on_output_loss,
+                        self.rename_group_action, self.delete_group_action):
+            control.setEnabled(editable)
+        self.sequence_picker.setEnabled(not self._running and bool(self._sequences))
+        self.group_button.setEnabled(not self._running)
+        self.add_group_action.setEnabled(not self._running and len(self._sequences) < MAX_SEQUENCE_GROUPS)
+
+    def _copy_checked(self) -> None:
+        if self._running:
+            return
+        specs = []
+        for spec in self._snapshot():
+            specs.append(spec)
+            if spec["checked"]:
+                specs.append(spec.copy())
+        self._rebuild(specs)
+
+    def _move_checked(self, direction: int) -> None:
+        if self._running:
+            return
+        specs = self._snapshot()
+        indices = range(1, len(specs)) if direction < 0 else range(len(specs) - 2, -1, -1)
+        for index in indices:
+            other = index + direction
+            if specs[index]["checked"] and not specs[other]["checked"]:
+                specs[index], specs[other] = specs[other], specs[index]
+        self._rebuild(specs)
+
+    def _move_selection(self, direction: int) -> None:
+        if self._selected_row is None:
+            self._move_checked(direction)
+        else:
+            self.move_step(self._selected_row, self._selected_row + (-1 if direction < 0 else 2))
 
     def add_step(self, kind: str) -> None:
-        if self._running:
+        if self._running or self._sequence_index < 0 or kind not in KIND_LABELS:
             return
         self._append(
             {
@@ -196,7 +359,7 @@ class SequencePanel(QWidget):
             step = {
                 "row": index,
                 "kind": kind,
-                "seconds": round(max(0.0, float(data["timing"].value())), 1),
+                "seconds": data["timing"].value(),
             }
             if kind == KIND_SET:
                 step["voltage"] = round(min(float(data["voltage"].value()), self._max_voltage), 2)
@@ -235,30 +398,22 @@ class SequencePanel(QWidget):
             target -= 1
         specs.insert(target, item)
         self._rebuild(specs)
+        self.table.selectRow(target)
+        self.table.scrollToItem(self.table.item(target, 1))
 
     def set_running(self, running: bool) -> None:
         self._running = running
         self.table.set_locked(running)
-        for button in (
-            self.add_set_button,
-            self.add_on_button,
-            self.add_off_button,
-            self.select_all_button,
-            self.select_none_button,
-            self.delete_button,
-            self.clear_button,
-            self.run_button,
-            self.loop_step,
-        ):
-            button.setEnabled(not running)
+        self._update_group_controls()
         self.stop_button.setEnabled(running)
         for data in self._rows:
-            data["check"].setEnabled(not running)
-            data["remove"].setEnabled(not running)
-            data["timing_step"].setReadOnly(running)
+            for control in ("check", "remove", "copy"):
+                data[control].setEnabled(not running)
+            data["timing"].setReadOnly(running)
             if data["kind"] == KIND_SET:
-                data["voltage_step"].setReadOnly(running)
-                data["current_step"].setReadOnly(running)
+                data["voltage"].setReadOnly(running)
+                data["current"].setReadOnly(running)
+        self._update_header()
         if not running:
             self.set_active_row(None)
 
@@ -277,6 +432,9 @@ class SequencePanel(QWidget):
                     host.style().unpolish(host)
                     host.style().polish(host)
                     host.update()
+        item = self.table.item(row, 1) if row is not None else None
+        if item is not None:
+            self.table.scrollToItem(item)
 
     def apply_theme(self) -> None:
         self.set_active_row(getattr(self, "_active_row", None))
@@ -302,55 +460,68 @@ class SequencePanel(QWidget):
         kind = spec["kind"]
         check = TickBox()
         check.setChecked(bool(spec.get("checked", True)))
-        self.table.setCellWidget(row, 0, _center(check))
+        selection = _center(check)
+        selection.setProperty("sequenceMarker", True)
+        self.table.setCellWidget(row, 0, selection)
         number = QTableWidgetItem(str(row + 1))
         number.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        number.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        number.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         number.setToolTip("按住上下拖动调整顺序")
         self.table.setItem(row, 1, number)
-        kind_item = QTableWidgetItem(KIND_LABELS[kind])
-        kind_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        kind_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        label = KIND_LABELS[kind]
+        kind_item = QTableWidgetItem()
+        kind_item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
+        icon, tone = KIND_ICONS[kind]
+        kind_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         kind_item.setToolTip("按住上下拖动调整顺序")
         self.table.setItem(row, 2, kind_item)
+        kind_cell = _gap()
+        kind_cell.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        kind_layout = kind_cell.layout()
+        kind_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        kind_layout.setSpacing(6)
+        kind_layout.addWidget(IconView(icon, 16, tone))
+        kind_layout.addWidget(QLabel(label))
+        self.table.setCellWidget(row, 2, kind_cell)
         if kind == KIND_SET:
             voltage = _value_spin(self._max_voltage, V_STEP, float(spec.get("voltage", 0.0)))
             current = _value_spin(self._max_current, I_STEP, float(spec.get("current", 0.0)))
-            voltage_step = Stepper(voltage)
-            current_step = Stepper(current)
             voltage.exceeded.connect(lambda: self.limited.emit("电压设定不能高于保护电压"))
             current.exceeded.connect(lambda: self.limited.emit("电流设定不能高于保护电流"))
         else:
             voltage = _dash()
             current = _dash()
-            voltage_step = voltage
-            current_step = current
         timing = _time_spin(float(spec.get("seconds", 1.0)))
-        timing_step = Stepper(timing)
-        self.table.setCellWidget(row, 3, _gap(voltage_step))
-        self.table.setCellWidget(row, 4, _gap(current_step))
-        self.table.setCellWidget(row, 5, _gap(timing_step))
-        remove = _button("", "trash")
-        remove.setToolTip("删除此步骤")
-        remove.setAccessibleName("删除此步骤")
-        remove.setObjectName("rowAction")
-        remove.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.table.setCellWidget(row, 6, _gap(remove))
+        self.table.setCellWidget(row, 3, _gap(voltage))
+        self.table.setCellWidget(row, 4, _gap(current))
+        self.table.setCellWidget(row, 5, _gap(timing))
+        actions = _gap()
+        actions.setProperty("sequenceActions", True)
+        copy = _row_button(actions, "copy", "复制此步骤")
+        remove = _row_button(actions, "trash", "删除此步骤")
+        self.table.setCellWidget(row, 6, actions)
         data = {
             "kind": kind,
             "check": check,
             "voltage": voltage,
             "current": current,
             "timing": timing,
-            "voltage_step": voltage_step,
-            "current_step": current_step,
-            "timing_step": timing_step,
+            "copy": copy,
             "remove": remove,
         }
         self._rows.append(data)
         check.toggled.connect(self._update_header)
         self._update_header()
+        copy.clicked.connect(lambda: self._copy_row(data))
         remove.clicked.connect(lambda _checked=False, item=data: self._remove_data(item))
+
+    def _copy_row(self, data: dict) -> None:
+        if self._running or data not in self._rows:
+            return
+        index = self._rows.index(data)
+        specs = self._snapshot()
+        specs.insert(index + 1, specs[index].copy())
+        self._rebuild(specs)
 
     def _snapshot(self) -> list[dict]:
         specs = []
@@ -358,7 +529,7 @@ class SequencePanel(QWidget):
             spec = {
                 "kind": data["kind"],
                 "checked": data["check"].isChecked(),
-                "seconds": round(max(0.0, float(data["timing"].value())), 1),
+                "seconds": data["timing"].value(),
             }
             if data["kind"] == KIND_SET:
                 spec["voltage"] = round(float(data["voltage"].value()), 2)
@@ -402,9 +573,6 @@ class SequencePanel(QWidget):
             if item is not None:
                 item.setText(str(index + 1))
                 item.setToolTip("按住上下拖动调整顺序")
-            kind_item = self.table.item(index, 2)
-            if kind_item is not None:
-                kind_item.setToolTip("按住上下拖动调整顺序")
         self._update_header()
 
     def _update_header(self) -> None:
@@ -413,6 +581,37 @@ class SequencePanel(QWidget):
         header.checked = bool(self._rows) and checked == len(self._rows)
         header.partial = 0 < checked < len(self._rows)
         header.viewport().update()
+        for button in (self.copy_button, self.delete_button):
+            button.setEnabled(bool(checked) and not self._running)
+        self._update_move_buttons()
+        self.table.updateGeometry()
+
+    def _update_table_selection(self) -> None:
+        rows = self.table.selectionModel().selectedRows(1)
+        previous = self._selected_row
+        self._selected_row = rows[0].row() if rows else None
+        for row in {previous, self._selected_row}:
+            if row is None or row >= self.table.rowCount():
+                continue
+            for column in range(self.table.columnCount()):
+                host = self.table.cellWidget(row, column)
+                if host is not None:
+                    host.setProperty("selectedRow", row == self._selected_row)
+                    host.style().unpolish(host)
+                    host.style().polish(host)
+                    host.update()
+        self._update_move_buttons()
+
+    def _update_move_buttons(self) -> None:
+        if self._selected_row is not None:
+            can_move_up = self._selected_row > 0
+            can_move_down = self._selected_row < self.table.rowCount() - 1
+        else:
+            checked = [data["check"].isChecked() for data in self._rows]
+            can_move_up = any(not above and below for above, below in zip(checked, checked[1:]))
+            can_move_down = any(above and not below for above, below in zip(checked, checked[1:]))
+        self.up_button.setEnabled(can_move_up and not self._running)
+        self.down_button.setEnabled(can_move_down and not self._running)
 
     def _on_loop_edited(self) -> None:
         if not self._running:
@@ -453,16 +652,71 @@ class SequenceTable(QTableWidget):
         self._press_row = -1
         self._press_pos = QPoint()
         self._locked = False
+        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.setDragEnabled(False)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
-        self.setDropIndicatorShown(True)
         self.setMouseTracking(True)
+        self._insertion_line = QFrame(self.viewport())
+        self._insertion_line.setObjectName("sequenceInsertionLine")
+        self._insertion_line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._insertion_line.hide()
 
     def set_locked(self, locked: bool) -> None:
         self._locked = locked
         if locked:
+            self.clearSelection()
             self.viewport().unsetCursor()
+            self._insertion_line.hide()
+        self.setSelectionMode(QTableWidget.SelectionMode.NoSelection if locked
+                              else QTableWidget.SelectionMode.SingleSelection)
+
+    def setCellWidget(self, row, column, widget) -> None:
+        super().setCellWidget(row, column, widget)
+        if widget is not None:
+            for control in [widget, *widget.findChildren(QWidget)]:
+                control.installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        if (event.type() == QEvent.Type.MouseButtonPress and not getattr(self, "_locked", True)
+                and event.button() == Qt.MouseButton.LeftButton and isinstance(watched, QWidget)
+                and self.viewport().isAncestorOf(watched)):
+            row = self.rowAt(watched.mapTo(self.viewport(), event.position().toPoint()).y())
+            if row >= 0:
+                self.selectRow(row)
+        return super().eventFilter(watched, event)
+
+    def sizeHint(self) -> QSize:
+        return QSize(super().sizeHint().width(), self._height_for_rows(self.rowCount()))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(super().minimumSizeHint().width(), self._height_for_rows(min(2, self.rowCount())))
+
+    def _height_for_rows(self, rows: int) -> int:
+        header = self.horizontalHeader()
+        bar = self.horizontalScrollBar()
+        return (max(header.minimumHeight(), header.sizeHint().height()) +
+                rows * self.verticalHeader().defaultSectionSize() +
+                (bar.sizeHint().height() if rows and bar.maximum() else 0) + 2 * self.frameWidth())
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self.viewport())
+        palette = colors()
+        painter.setPen(QColor(palette["sequence_grid"]))
+        row = self.rowAt(event.rect().top())
+        while 0 <= row < self.rowCount():
+            y = self.rowViewportPosition(row) + self.rowHeight(row) - 1
+            if y > event.rect().bottom():
+                break
+            painter.drawLine(event.rect().left(), y, event.rect().right(), y)
+            row += 1
+        painter.setPen(QColor(palette["sequence_column_grid"]))
+        for column in range(self.columnCount() - 1):
+            x = self.columnViewportPosition(column) + self.columnWidth(column) - 1
+            painter.drawLine(x, event.rect().top(), x, event.rect().bottom())
+        painter.end()
 
     def mousePressEvent(self, event) -> None:
         pos = event.position().toPoint()
@@ -507,20 +761,28 @@ class SequenceTable(QTableWidget):
             drag.setPixmap(self.viewport().grab(rect))
             drag.setHotSpot(QPoint(16, rect.height() // 2))
         drag.exec(Qt.DropAction.MoveAction)
+        self._insertion_line.hide()
 
     def dragEnterEvent(self, event) -> None:
         if self._locked or not event.mimeData().hasFormat(ROW_MIME):
             event.ignore()
             return
+        self._show_insertion_line(self._insert_at(event.position().toPoint()))
         event.acceptProposedAction()
 
     def dragMoveEvent(self, event) -> None:
         if self._locked or not event.mimeData().hasFormat(ROW_MIME):
             event.ignore()
             return
+        self._show_insertion_line(self._insert_at(event.position().toPoint()))
         event.acceptProposedAction()
 
+    def dragLeaveEvent(self, event) -> None:
+        self._insertion_line.hide()
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event) -> None:
+        self._insertion_line.hide()
         if self._locked or not event.mimeData().hasFormat(ROW_MIME):
             event.ignore()
             return
@@ -530,13 +792,20 @@ class SequenceTable(QTableWidget):
         self.reordered.emit(source, target)
 
     def _insert_at(self, pos: QPoint) -> int:
-        index = self.indexAt(pos)
-        if index.row() < 0:
+        row = self.rowAt(pos.y())
+        if row < 0:
             return self.rowCount()
-        rect = self.visualRect(index)
-        if pos.y() > rect.center().y():
-            return index.row() + 1
-        return index.row()
+        return row + int(pos.y() - self.rowViewportPosition(row) >= self.rowHeight(row) / 2)
+
+    def _show_insertion_line(self, target: int) -> None:
+        row = min(target, self.rowCount() - 1)
+        y = self.rowViewportPosition(row) if row >= 0 else 0
+        if row >= 0 and target == self.rowCount():
+            y += self.rowHeight(row)
+        viewport = self.viewport()
+        self._insertion_line.setGeometry(0, max(0, min(y - 1, viewport.height() - 3)), viewport.width(), 3)
+        self._insertion_line.show()
+        self._insertion_line.raise_()
 
 
 class TickBox(QCheckBox):
@@ -632,26 +901,6 @@ class LoopSpin(QSpinBox):
         super().stepBy(steps)
 
 
-def _module(title: str, *rows: list[QWidget]) -> QFrame:
-    frame = QFrame()
-    frame.setObjectName("group")
-    frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    outer = QVBoxLayout(frame)
-    outer.setContentsMargins(12, 6, 12, 12)
-    outer.setSpacing(10)
-    icon = {"子序列功能块": "sliders-horizontal", "功能块操作": "settings", "循环设定": "scan"}[title]
-    outer.addWidget(section_heading(title, icon))
-    for widgets in rows:
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        for widget in widgets:
-            row.addWidget(widget, 0 if widget.objectName() == "loopSlash" else 1)
-        if len(widgets) == 1:
-            row.addStretch(1)
-        outer.addLayout(row)
-    return frame
-
-
 def _button(text: str, icon: str | None = None, tone: str = "text") -> QPushButton:
     button = ActionButton(text)
     button.setObjectName("tool")
@@ -660,11 +909,23 @@ def _button(text: str, icon: str | None = None, tone: str = "text") -> QPushButt
     return button
 
 
+def _row_button(host: QWidget, icon: str, label: str) -> QPushButton:
+    button = _button("", icon)
+    button.setObjectName("rowAction")
+    button.setFixedSize(22, 24)
+    button.setIconSize(QSize(15, 15))
+    button.setToolTip(label)
+    button.setAccessibleName(label)
+    host.layout().addWidget(button)
+    return button
+
+
 def _value_spin(maximum: float, step: float, value: float) -> PrecisionBox:
     box = PrecisionBox()
     box.setRange(0.0, maximum)
     box.setDecimals(2)
     box.setSingleStep(step)
+    box.setAlignment(Qt.AlignmentFlag.AlignCenter)
     box.setValue(min(max(0.0, value), maximum))
     return box
 
@@ -674,12 +935,13 @@ def _time_spin(value: float) -> QDoubleSpinBox:
     box.setLocale(QLocale.c())
     box.setGroupSeparatorShown(False)
     box.setKeyboardTracking(False)
-    box.setAlignment(Qt.AlignmentFlag.AlignRight)
+    box.setAlignment(Qt.AlignmentFlag.AlignCenter)
     box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+    box.setDecimals(2)
     box.setRange(0.0, TIME_MAX)
-    box.setDecimals(1)
     box.setSingleStep(TIME_STEP)
-    box.setToolTip("保持时长，步进 0.1 s")
+    box.setSpecialValueText("—")
+    box.setToolTip(f"保持时长，步进 {TIME_STEP:g} s")
     box.setValue(min(max(0.0, value), TIME_MAX))
     return box
 
@@ -691,14 +953,15 @@ def _dash() -> QLabel:
     return label
 
 
-def _gap(widget: QWidget) -> QWidget:
+def _gap(widget: QWidget | None = None) -> QWidget:
     host = QWidget()
     host.setObjectName("sequenceCell")
     host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
     layout = QHBoxLayout(host)
     layout.setContentsMargins(4, 2, 4, 2)
     layout.setSpacing(0)
-    layout.addWidget(widget)
+    if widget is not None:
+        layout.addWidget(widget)
     return host
 
 

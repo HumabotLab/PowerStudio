@@ -38,26 +38,48 @@ from axpp.simulator import Simulator
 from axpp.transport import SIMULATOR_PORT
 
 APP_TITLE = "Power Studio"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 
 class DeviceBridge(QObject):
     """把设备线程的回调收成信号，界面槽在主线程执行。"""
 
-    status_received = Signal(object)
+    status_received = Signal(object, float)
     link_changed = Signal(bool, str)
     write_done = Signal(str, bool, str)
     busy_changed = Signal(bool)
     latency_changed = Signal(float)
     notice = Signal(str, str)
 
-    def attach(self, device: DeviceService) -> None:
-        device.on_status = self.status_received.emit
-        device.on_link = self.link_changed.emit
+    def attach(self, device: DeviceService, record_sample, record_event) -> None:
+        self._record_sample = record_sample
+        self._record_event = record_event
+        self._feedback_lost = False
+        device.on_status = self._status
+        device.on_link = self._link
         device.on_write_done = self.write_done.emit
         device.on_busy = self.busy_changed.emit
         device.on_latency = self.latency_changed.emit
-        device.on_notice = self.notice.emit
+        device.on_notice = self._notice
+
+    def _status(self, status: Status) -> None:
+        now = time.monotonic()
+        if self._feedback_lost:
+            self._record_event("feedback_restored", "", now)
+            self._feedback_lost = False
+        self._record_sample(status, now)
+        self.status_received.emit(status, now)
+
+    def _link(self, connected: bool, message: str) -> None:
+        self._feedback_lost = False
+        self._record_event("connect" if connected else "disconnect", message, time.monotonic())
+        self.link_changed.emit(connected, message)
+
+    def _notice(self, text: str, level: str) -> None:
+        if text == "反馈中断":
+            self._feedback_lost = True
+            self._record_event("feedback_lost", text, time.monotonic())
+        self.notice.emit(text, level)
 
 
 class MainWindow(QMainWindow):
@@ -91,9 +113,13 @@ class MainWindow(QMainWindow):
         self.feedback = FeedbackPanel()
         self.plot = PlotPanel()
         self.plot.setObjectName("plotHost")
+        self.plot.apply_display_preferences(settings.get("plot_display"))
+        self.plot.display_preferences_changed.connect(self._save_plot_display)
         self.plot.sample_hz_changed.connect(self._device.set_poll_hz)
         self._device.set_poll_hz(self.plot.sample_hz.value())
         self.status = StatusLine()
+        self.plot.record_message.connect(self.status.show_message)
+        self.plot.data_state_changed.connect(self._refresh_status_metrics)
 
         right = QVBoxLayout()
         right.setContentsMargins(10, 10, 10, 10)
@@ -102,7 +128,8 @@ class MainWindow(QMainWindow):
         right.addWidget(self.plot, 1)
         right_panel = QWidget()
         right_panel.setObjectName("workbench")
-        right_panel.setMinimumWidth(480)
+        margins = right.contentsMargins()
+        right_panel.setMinimumWidth(self.feedback.minimumWidth() + margins.left() + margins.right())
         right_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         right_panel.setLayout(right)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -158,13 +185,14 @@ class MainWindow(QMainWindow):
         self._seq_write_i = 0
         self._seq_after_writes = None
         self._seq_deadline = 0.0
+        self._seq_expected_off = False
         self._seq_timer = QTimer(self)
         self._seq_timer.setSingleShot(True)
         self._seq_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._seq_timer.timeout.connect(self._seq_on_timer)
 
         self._bridge = DeviceBridge(self)
-        self._bridge.attach(self._device)
+        self._bridge.attach(self._device, self.plot.record_sample, self.plot.record_event)
         self._bridge.status_received.connect(self._on_status)
         self._bridge.link_changed.connect(self._on_link)
         self._bridge.write_done.connect(self._on_write_done)
@@ -177,7 +205,6 @@ class MainWindow(QMainWindow):
         self._stale_timer.setInterval(200)
         self._stale_timer.timeout.connect(self._check_stale)
         self._stale_timer.start()
-        self.status.show_message("未连接", "info")
         theme = str(settings.get("theme", "dark"))
         on_top = bool(settings.get("on_top", False))
         self._theme = theme if theme in ("dark", "light") else "dark"
@@ -197,11 +224,11 @@ class MainWindow(QMainWindow):
     def _align_connection_summary(self) -> None:
         if not hasattr(self, "feedback"):
             return
-        power_right = self.feedback.power.mapTo(self, QPoint(self.feedback.power.width(), 0)).x()
+        feedback_right = self.feedback.mapTo(self, QPoint(self.feedback.width(), 0)).x()
         connection_right = self.connection.mapTo(self, QPoint(self.connection.width(), 0)).x()
         layout = self.connection.layout()
         margins = layout.contentsMargins()
-        right = max(0, connection_right - power_right)
+        right = max(0, connection_right - feedback_right)
         if margins.right() != right:
             layout.setContentsMargins(margins.left(), margins.top(), right, margins.bottom())
 
@@ -271,6 +298,10 @@ class MainWindow(QMainWindow):
         self.setMenuWidget(bar)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.plot.prepare_close():
+            event.ignore()
+            QTimer.singleShot(100, self, self.close)
+            return
         self._device.disconnect()
         self._device.close()
         event.accept()
@@ -367,6 +398,13 @@ class MainWindow(QMainWindow):
             encoding="utf-8",
         )
 
+    def _save_plot_display(self, preferences: dict) -> None:
+        self._settings["plot_display"] = preferences
+        try:
+            self._write_settings()
+        except OSError as exc:
+            self.status.show_message(f"无法写入曲线显示设置：{exc}", "error")
+
     def _connect(self) -> None:
         self.connection.set_connecting()
         port = self.connection.selected_port()
@@ -378,6 +416,7 @@ class MainWindow(QMainWindow):
         self._connected = connected
         self.connection.set_connected(connected)
         self.control.set_connected(connected)
+        self.status.show_connection(connected, self.connection.port_name.text())
         if not connected and self._seq_running:
             self._seq_stop()
             self.status.show_message("序列已停止：连接断开", "error")
@@ -385,7 +424,8 @@ class MainWindow(QMainWindow):
         self.control.set_busy(False)
         if connected:
             self._sticky_error = False
-            self.status.show_message("已连接", "info")
+            self.status.show_message("", "info")
+            self._refresh_status_metrics()
             return
         self._reset_view()
         if message:
@@ -393,8 +433,8 @@ class MainWindow(QMainWindow):
         else:
             self.status.show_message("上位机已断开，设备输出状态未知", "info")
 
-    def _on_status(self, status: Status) -> None:
-        now = time.monotonic()
+    def _on_status(self, status: Status, sampled_at: float | None = None) -> None:
+        now = time.monotonic() if sampled_at is None else sampled_at
         if self._t0 is None:
             self._t0 = now
         self._last_status_at = now
@@ -402,6 +442,8 @@ class MainWindow(QMainWindow):
         while self._stamps and now - self._stamps[0] > 1:
             self._stamps.popleft()
         self.connection.set_sample_rate(float(len(self._stamps)), stale=False)
+        unexpected_off = (self._seq_running and self._output_on is True and not status.output_on
+                          and not self._seq_expected_off and self.control.sequence.stop_on_output_loss.isChecked())
         self._output_on = status.output_on
         self.feedback.update_status(status, stale=False)
         self.connection.set_meters(status.input_voltage_v, status.temperature_c, stale=False)
@@ -418,12 +460,15 @@ class MainWindow(QMainWindow):
                 temperature_c=status.temperature_c,
                 constant_current=status.constant_current,
                 output_on=status.output_on,
-            )
+            ),
+            sampled_at=now,
         )
+        if unexpected_off:
+            self._seq_fail("序列已停止：检测到输出异常关闭")
         if self._sticky_error:
             return
         if self.status.message.text() == "反馈中断":
-            self.status.show_message("已连接", "info")
+            self.status.show_message("", "info")
 
     def _on_notice(self, text: str, level: str) -> None:
         if text == "反馈中断":
@@ -432,18 +477,31 @@ class MainWindow(QMainWindow):
         self.status.show_message(text, level)
 
     def _on_busy(self, busy: bool) -> None:
-        if self._batch is not None:
+        if self._batch is not None or self._seq_running:
             self.control.set_busy(True)
             return
         self.control.set_busy(busy)
 
     def _check_stale(self) -> None:
+        self._refresh_status_metrics()
         if not self._connected or self._last_status_at is None or self._sticky_error:
             return
         if time.monotonic() - self._last_status_at > 1:
             self.feedback.set_stale(True)
             self.connection.set_meters_stale(True)
             self.status.show_message("反馈中断", "error")
+
+    def _refresh_status_metrics(self) -> None:
+        active = (self._connected and self._last_status_at is not None
+                  and time.monotonic() - self._last_status_at <= 1)
+        recording = self.plot.recording_progress()
+        points = self.plot.live_sample_count if self._connected else None
+        if recording is None:
+            self.status.show_recording(None)
+        else:
+            duration, points, stopping = recording
+            self.status.show_recording(duration, stopping)
+        self.status.show_acquisition(active, points, len(self._stamps) if active else None)
 
     def _toggle_output(self) -> None:
         if self._output_on:
@@ -512,7 +570,7 @@ class MainWindow(QMainWindow):
         self._device.write_raw(command, raw, label)
 
     def _on_write_done(self, label: str, ok: bool, detail: str) -> None:
-        if self._seq_wait_write:
+        if self._seq_wait_write and label == self._seq_writes[self._seq_write_i][2]:
             self._seq_on_write(label, ok, detail)
             return
         if label.startswith("序列"):
@@ -559,11 +617,13 @@ class MainWindow(QMainWindow):
         self._seq_loop_i = 1
         self._seq_loop_n = self.control.sequence.loop_count()
         self._seq_running = True
+        self._seq_expected_off = False
+        self.status.show_message("", "info")
         self.control.set_busy(True)
         self.control.sequence.set_running(True)
         self._seq_execute()
 
-    def _seq_stop(self) -> None:
+    def _seq_stop(self, report: bool = True) -> None:
         was_running = self._seq_running or self._seq_wait_write
         self._seq_running = False
         self._seq_wait_write = False
@@ -571,7 +631,8 @@ class MainWindow(QMainWindow):
         self._seq_timer.stop()
         self.control.sequence.set_running(False)
         self.control.set_busy(False)
-        if was_running:
+        self.status.show_sequence()
+        if was_running and report:
             self.status.show_message("序列已停止", "info")
 
     def _seq_execute(self) -> None:
@@ -582,19 +643,16 @@ class MainWindow(QMainWindow):
                 self._seq_loop_i += 1
                 self._seq_index = 0
             else:
-                self._seq_running = False
-                self.control.sequence.set_running(False)
-                self.control.set_busy(False)
-                self.status.show_message("序列已完成", "info")
+                if self.control.sequence.stop_output_on_completion.isChecked():
+                    self._seq_expected_off = True
+                    self._seq_begin_writes([(Command.OUTPUT, 0, "序列完成关闭输出")], self._seq_complete)
+                else:
+                    self._seq_complete()
                 return
         step = self._seq_steps[self._seq_index]
         self.control.sequence.set_active_row(step["row"])
         self.control.sequence.set_loop_progress(self._seq_loop_i)
-        loop_text = "∞" if self._seq_loop_n == 0 else str(self._seq_loop_n)
-        self.status.show_message(
-            f"序列 步骤 {self._seq_index + 1}/{len(self._seq_steps)} · 循环 {self._seq_loop_i}/{loop_text}",
-            "info",
-        )
+        self.status.show_sequence(self._seq_index + 1, len(self._seq_steps))
         kind = step["kind"]
         if kind == "set":
             try:
@@ -607,17 +665,25 @@ class MainWindow(QMainWindow):
                 return
             self._seq_begin_writes(writes, lambda seconds=float(step["seconds"]): self._seq_hold(seconds))
         elif kind == "on":
+            self._seq_expected_off = False
             self._seq_begin_writes(
                 [(Command.OUTPUT, 1, "序列输出开")],
                 lambda seconds=float(step["seconds"]): self._seq_hold(seconds),
             )
         elif kind == "off":
+            self._seq_expected_off = True
             self._seq_begin_writes(
                 [(Command.OUTPUT, 0, "序列输出关")],
                 lambda seconds=float(step["seconds"]): self._seq_hold(seconds),
             )
+        elif kind == "wait":
+            self._seq_hold(float(step["seconds"]))
         else:
             self._seq_fail("无法识别的步骤")
+
+    def _seq_complete(self) -> None:
+        self._seq_stop(report=False)
+        self.status.show_message("序列已完成", "info")
 
     def _seq_begin_writes(self, writes: list[tuple[int, int, str]], afterwards) -> None:
         self._seq_writes = writes
@@ -648,7 +714,10 @@ class MainWindow(QMainWindow):
         if not self._seq_running:
             return
         self._seq_deadline = time.perf_counter() + max(0.0, seconds)
-        self._seq_arm_timer()
+        if seconds <= 0:
+            self._seq_timer.start(1)
+        else:
+            self._seq_arm_timer()
 
     def _seq_arm_timer(self) -> None:
         if not self._seq_running:
@@ -677,6 +746,7 @@ class MainWindow(QMainWindow):
         self._seq_timer.stop()
         self.control.sequence.set_running(False)
         self.control.set_busy(False)
+        self.status.show_sequence()
         self._sticky_error = True
         self.status.show_message(message, "error")
 
@@ -686,11 +756,12 @@ class MainWindow(QMainWindow):
         self._stamps.clear()
         self._last_status_at = None
         self.feedback.clear()
-        self.plot.clear()
+        self.plot.clear_live()
         self.connection.set_sample_rate(None, False)
         self.status.show_latency(None)
         self.connection.set_output(None)
         self.connection.clear_meters()
+        self._refresh_status_metrics()
 
 
 def load_settings(path: Path) -> dict:

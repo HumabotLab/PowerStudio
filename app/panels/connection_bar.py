@@ -96,7 +96,7 @@ class ConnectionBar(QFrame):
         for label, icon in ((self.input_voltage, "zap"), (self.temperature, "thermometer"),
                             (self.sample_rate, "activity")):
             summary.addWidget(_status_badge(label, icon))
-        mode_badge = _status_badge(self.mode_pill, "sliders-horizontal", "modeBadge")
+        mode_badge = _status_badge(self.mode_pill, "gauge", "modeBadge")
         mode_badge.setToolTip(self.mode_pill.toolTip())
         summary.addWidget(mode_badge)
         summary.addWidget(_status_badge(self.output_pill, "power", "outputBadge"))
@@ -260,7 +260,7 @@ class ConnectionBar(QFrame):
                 badge.icon_view.tone = "white" if kind == "on" else "text"
                 badge.icon_view.update()
             elif badge.objectName() == "modeBadge":
-                badge.icon_view.tone = {"cv": "green", "cc": "amber"}.get(kind, "muted")
+                badge.icon_view.tone = {"cv": "text", "cc": "amber"}.get(kind, "muted")
                 badge.icon_view.update()
 
 

@@ -1,4 +1,4 @@
-"""Render the dashboard and overflow placeholders without connecting a device."""
+"""Render the dashboard and its menus without connecting a device."""
 
 import math
 import os
@@ -16,7 +16,7 @@ from loguru import logger
 
 from app.main import _font
 from app.mainwindow import MainWindow
-from app.panels.plot_panel import Sample, cursor_drag_pointer
+from app.panels.plot_panel import Sample
 from axpp.device import DeviceService
 from axpp.protocol import Status
 
@@ -63,7 +63,6 @@ def main() -> None:
                 application.processEvents()
             window.grab().save(str(destination / f"dashboard-stack-{theme}.png"))
             window.plot.canvas.grab().save(str(destination / f"plot-stack-cursors-{theme}.png"))
-            cursor_drag_pointer().pixmap().save(str(destination / "cursor-drag-pointer.png"))
             window.control.set_page("settings")
             window.splitter.setSizes([650, 1150])
             application.processEvents()

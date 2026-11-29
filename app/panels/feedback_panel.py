@@ -9,7 +9,12 @@ from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from app.icons import IconView
+from app.theme import INPUT_VOLTAGE_COLOR
 from axpp.protocol import Status
+
+
+_MIN_CARD_WIDTH = 230
+_CARD_SPACING = 12
 
 
 class _ExtremaRegion(QFrame):
@@ -59,7 +64,7 @@ class _Readout(QFrame):
         super().__init__()
         self.setObjectName("readoutCard")
         self.setFixedHeight(120)
-        self.setMinimumWidth(230)
+        self.setMinimumWidth(_MIN_CARD_WIDTH)
         self._color = color
         self._digits = digits
         self._last_value: float | None = None
@@ -97,13 +102,16 @@ class _Readout(QFrame):
         self._paint(False)
 
     def show_value(self, number: float, stale: bool) -> None:
-        self.value.setText(format(number, self._digits))
-        if not stale and math.isfinite(number):
+        finite = math.isfinite(number)
+        self.value.setText(format(number, self._digits) if finite else "—")
+        if not finite:
+            self._last_value = None
+        elif not stale:
             self._last_value = number
             self._minimum = number if self._minimum is None else min(self._minimum, number)
             self._maximum = number if self._maximum is None else max(self._maximum, number)
             self._show_extrema()
-        self._paint(stale)
+        self._paint(stale or not finite)
 
     def show_blank(self) -> None:
         self.value.setText("—")
@@ -163,33 +171,45 @@ class FeedbackPanel(QWidget):
         self.voltage = _Readout("输出电压", "V", "#3DDC97", ".2f", "zap")
         self.current = _Readout("输出电流", "A", "#4C9AFF", ".2f", "refresh-cw")
         self.power = _Readout("输出功率", "W", "#F5A524", ".2f", "activity")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        layout.addWidget(self.voltage, 1)
-        layout.addWidget(self.current, 1)
-        layout.addWidget(self.power, 1)
+        self.input_voltage = _Readout("输入电压", "V", INPUT_VOLTAGE_COLOR, ".2f", "zap")
+        self._readouts = (self.voltage, self.current, self.power, self.input_voltage)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(_CARD_SPACING)
+        self.setMinimumWidth(2 * _MIN_CARD_WIDTH + _CARD_SPACING)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._columns = 0
+        self._arrange_readouts()
         self._stale = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._arrange_readouts()
+
+    def _arrange_readouts(self) -> None:
+        columns = 4 if self.width() >= 4 * _MIN_CARD_WIDTH + 3 * _CARD_SPACING else 2
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for index, readout in enumerate(self._readouts):
+            self._grid.removeWidget(readout)
+            self._grid.addWidget(readout, index // columns, index % columns)
+            self._grid.setColumnStretch(index, int(index < columns))
 
     def update_status(self, status: Status, stale: bool = False) -> None:
         self._stale = stale
-        self.voltage.show_value(status.voltage_v, stale)
-        self.current.show_value(status.current_a, stale)
-        self.power.show_value(status.power_w, stale)
+        values = (status.voltage_v, status.current_a, status.power_w, status.input_voltage_v)
+        for readout, value in zip(self._readouts, values):
+            readout.show_value(value, stale)
 
     def set_stale(self, stale: bool) -> None:
         if stale == self._stale:
             return
         self._stale = stale
-        for readout in (self.voltage, self.current, self.power):
-            text = readout.value.text()
-            if text == "—":
-                readout.show_blank()
-            else:
-                readout._paint(stale)
+        for readout in self._readouts:
+            readout._paint(stale or readout.value.text() == "—")
 
     def clear(self) -> None:
         self._stale = False
-        self.voltage.show_blank()
-        self.current.show_blank()
-        self.power.show_blank()
+        for readout in self._readouts:
+            readout.show_blank()

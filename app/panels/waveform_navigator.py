@@ -10,7 +10,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QWidget
 
-from app.icons import ActionButton, button_icon, icon_color, lucide_icon
+from app.icons import ActionButton, HelpIcon, button_icon, icon_color, lucide_icon
 from app.theme import colors
 
 MIN_TIME_SPAN = 0.2
@@ -36,18 +36,24 @@ class WaveformNavigator(QFrame):
         self._toggle.setIconSize(QSize(26, 26))
         self._toggle.setCheckable(True)
         self._toggle.toggled.connect(self._set_expanded)
-        self.track = _WaveformTrack()
+        self.track = WaveformTrack()
         self.track.range_changed.connect(self.range_changed)
         self.track.preview_resized.connect(self.schedule_preview)
         self._return = ActionButton("返回实时")
         self._return.setObjectName("navigatorReturn")
         self._return.clicked.connect(self.return_requested)
+        self.help_icon = HelpIcon(
+            "波形导航器",
+            "拖动选区以平移主图\n拖动选区边缘以调整起止时间\n"
+            "单击空白处跳转\n双击空白处显示全部记录",
+        )
 
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 6, 10, 6)
         row.setSpacing(14)
         row.addWidget(self._toggle)
         row.addWidget(self.track, 1)
+        row.addWidget(self.help_icon)
         row.addWidget(self._return)
 
         self._preview_timer = QTimer(self)
@@ -96,13 +102,13 @@ class WaveformNavigator(QFrame):
         icon.addPixmap(dot, QIcon.Mode.Disabled)
         self._return.setIcon(icon)
 
-    def set_state(self, bounds: tuple[float, float] | None, can_return: bool, following: bool) -> None:
+    def set_state(self, bounds: tuple[float, float] | None, can_return: bool, following: bool, offline=False) -> None:
         if self.track.set_bounds(bounds):
             self.schedule_preview()
         self._return.setEnabled(can_return)
+        self._return.setText("跳至末尾" if offline else "实时跟随" if following else "返回实时")
         if self._return.property("following") != following:
             self._return.setProperty("following", following)
-            self._return.setText("实时跟随" if following else "返回实时")
             self._update_return_icon()
             self._return.style().unpolish(self._return)
             self._return.style().polish(self._return)
@@ -124,12 +130,13 @@ class WaveformNavigator(QFrame):
         self.schedule_preview()
 
 
-class _WaveformTrack(QWidget):
+class WaveformTrack(QWidget):
     range_changed = Signal(float, float)
     preview_resized = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, minimum_span: float = MIN_TIME_SPAN) -> None:
         super().__init__()
+        self._minimum_span = minimum_span
         self.expanded = False
         self._bounds: tuple[float, float] | None = None
         self._range = (0.0, 30.0)
@@ -141,10 +148,6 @@ class _WaveformTrack(QWidget):
         self._click_timer.timeout.connect(self._jump_to_time)
         self.setMouseTracking(True)
         self.setAccessibleName("波形导航器")
-        self.setToolTip(
-            "波形导航器\n拖动蓝色选区以平移主图\n拖动选区边缘以调整起止时间\n"
-            "单击空白处跳转到该时间\n双击空白处显示全部记录"
-        )
 
     def set_bounds(self, bounds: tuple[float, float] | None) -> bool:
         if self._bounds == bounds:
@@ -167,29 +170,20 @@ class _WaveformTrack(QWidget):
             self._range = start, end
             self.update()
 
-    def set_preview(self, times: np.ndarray, channels: list[tuple[str, np.ndarray]]) -> None:
+    def set_curves(self, channels: list[tuple[str, np.ndarray, np.ndarray]]) -> None:
         self._paths = []
-        if len(times) > 1 and self._bounds is not None:
-            bucket_size = max(1, math.ceil(len(times) / max(64, self.width())))
-            starts = np.arange(0, len(times), bucket_size)
-            if bucket_size > 1:
-                ends = np.minimum(starts + bucket_size - 1, len(times) - 1)
-                x = np.repeat(times[(starts + ends) // 2], 2)
-            else:
-                x = times
-            for color, raw in channels:
+        if self._bounds is not None:
+            for color, times, raw in channels:
                 finite = np.isfinite(raw)
                 if not finite.any():
                     continue
                 low, high = float(raw[finite].min()), float(raw[finite].max())
                 values = np.where(finite, raw, np.nan)
-                if bucket_size > 1:
-                    values = np.column_stack((np.fmin.reduceat(values, starts), np.fmax.reduceat(values, starts))).ravel()
                 if high > low:
                     y = 0.5 - 0.72 * ((values.astype(float) - low) / (high - low) - 0.5)
                 else:
                     y = np.where(np.isfinite(values), 0.5, np.nan)
-                self._paths.append((color, pg.functions.arrayToQPath(x, y, connect="finite")))
+                self._paths.append((color, pg.functions.arrayToQPath(times, y, connect="finite")))
         self.update()
 
     def resizeEvent(self, event) -> None:
@@ -215,31 +209,23 @@ class _WaveformTrack(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rail = self._rail()
         painter.setPen(QPen(QColor(palette["axis"]), 1) if self.expanded else Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(palette["plot_bg"] if self.expanded else palette["axis"]))
+        painter.setBrush(QColor(palette["plot_bg"] if self.expanded else palette["navigator_track"]))
         radius = 4 if self.expanded else rail.height() / 2
         painter.drawRoundedRect(rail, radius, radius)
         if self._bounds is None:
             return
         if self.expanded:
-            first, last = self._bounds
-            painter.save()
-            painter.setClipRect(rail.adjusted(1, 1, -1, -1))
-            painter.translate(rail.left(), rail.top())
-            painter.scale(rail.width() / (last - first), rail.height())
-            painter.translate(-first, 0)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            for color, path in self._paths:
-                pen = QPen(QColor(color), 1)
-                pen.setCosmetic(True)
-                painter.setPen(pen)
-                painter.drawPath(path)
-            painter.restore()
+            self._paint_curves(painter, rail)
         selected = self._selection(rail)
-        accent = QColor(icon_color("accent"))
         if not self.expanded:
-            painter.setBrush(accent)
+            painter.setBrush(QColor(palette["navigator_selection"]))
             painter.drawRoundedRect(selected, radius, radius)
             return
+        self._paint_expanded_selection(painter, selected, palette)
+        self._paint_time_labels(painter, rail, QColor(palette["plot_fg"]))
+
+    def _paint_expanded_selection(self, painter: QPainter, selected: QRectF, palette: dict) -> None:
+        accent = QColor(icon_color("accent"))
         fill = QColor(accent)
         fill.setAlpha(56)
         painter.setPen(QPen(accent, 1))
@@ -249,20 +235,39 @@ class _WaveformTrack(QWidget):
         painter.setBrush(QColor(palette["plot_bg"]))
         for x in (selected.left(), selected.right()):
             painter.drawRoundedRect(QRectF(x - 3, selected.center().y() - 10, 6, 20), 2, 2)
-        self._paint_time_labels(painter, rail, QColor(palette["plot_fg"]))
 
-    def _paint_time_labels(self, painter: QPainter, rail: QRectF, color: QColor) -> None:
+    def _paint_curves(self, painter: QPainter, rail: QRectF, stroke: float = 1) -> None:
+        first, last = self._bounds
+        painter.save()
+        painter.setClipRect(rail.adjusted(1, 1, -1, -1), Qt.ClipOperation.IntersectClip)
+        painter.translate(rail.left(), rail.top())
+        painter.scale(rail.width() / (last - first), rail.height())
+        painter.translate(-first, 0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for color, path in self._paths:
+            pen = QPen(QColor(color), stroke)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawPath(path)
+        painter.restore()
+
+    def _paint_time_labels(self, painter: QPainter, rail: QRectF, color: QColor,
+                           tick_color: QColor | None = None) -> None:
         first, last = self._bounds
         divisions = max(1, min(5, int(rail.width() / 115)))
         scale, unit = (3600, "h") if last >= 86400 else (60, "min") if last >= 3600 else (1, "s")
         precision = max(0, min(4, math.ceil(-math.log10((last - first) / divisions / scale))))
-        painter.setPen(color)
         for index in range(divisions + 1):
             fraction = index / divisions
+            tick_x = rail.left() + rail.width() * fraction
+            if tick_color is not None:
+                painter.setPen(tick_color)
+                painter.drawLine(QPointF(tick_x, rail.bottom()), QPointF(tick_x, rail.bottom() + 6))
             label = f"{(first + (last - first) * fraction) / scale:.{precision}f} {unit}"
             width = painter.fontMetrics().horizontalAdvance(label)
-            x = min(rail.right() - width, max(rail.left(), rail.left() + rail.width() * fraction - width / 2))
-            painter.drawText(QPointF(x, rail.bottom() + 17), label)
+            x = min(rail.right() - width, max(rail.left(), tick_x - width / 2))
+            painter.setPen(color)
+            painter.drawText(QPointF(x, rail.bottom() + (20 if tick_color is not None else 17)), label)
 
     def _hit(self, point: QPointF) -> str | None:
         rail = self._rail()
@@ -307,11 +312,11 @@ class _WaveformTrack(QWidget):
         if hit == "body":
             low, high = pan_range(left + offset, right - left, self._bounds)
         elif hit == "left":
-            high = max(first + MIN_TIME_SPAN, right)
-            low = max(first, min(max(first, left) + offset, last, high - MIN_TIME_SPAN))
+            high = max(first + self._minimum_span, right)
+            low = max(first, min(max(first, left) + offset, last, high - self._minimum_span))
         else:
-            low = min(left, last - MIN_TIME_SPAN)
-            high = min(last, max(min(last, right) + offset, first, low + MIN_TIME_SPAN))
+            low = min(left, last - self._minimum_span)
+            high = min(last, max(min(last, right) + offset, first, low + self._minimum_span))
         self.range_changed.emit(low, high)
 
     def mouseReleaseEvent(self, event) -> None:
