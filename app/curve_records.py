@@ -23,6 +23,8 @@ import numpy as np
 from app.file_outputs import candidates, publish_output, temporary_output
 
 US = 1_000_000
+FEEDBACK_STALE_S = 1.0
+_DEVICE_GAP_US = round(FEEDBACK_STALE_S * US)
 CHANNEL_KEYS = ("voltage_v", "current_a", "power_w", "input_voltage_v", "temperature_c")
 CURVE_KEYS = CHANNEL_KEYS[:-1]
 RAW_COLUMNS = "timestamp_us, voltage_v, current_a, power_w, input_voltage_v, temperature_c, mode, output"
@@ -187,8 +189,13 @@ def open_record(path: Path, cancel=None) -> RecordInfo:
                 _check(cancel)
                 raise
         last_sample_id = db.execute("SELECT max(sample_id) FROM samples").fetchone()[0]
-        return RecordInfo(path, count, first, last, metadata.get("gap_us", US),
-                          metadata.get("lod_base", US), metadata.get("lod_levels", 0), complete, last_sample_id)
+        gap = metadata.get("gap_us", US)
+        levels = metadata.get("lod_levels", 0)
+        if metadata.get("sample_hz") and gap < _DEVICE_GAP_US:
+            # Older device indexes already contain breaks from the shorter threshold.
+            gap, levels = _DEVICE_GAP_US, 0
+        return RecordInfo(path, count, first, last, gap,
+                          metadata.get("lod_base", US), levels, complete, last_sample_id)
 
 
 def _points(times, values):
@@ -250,14 +257,13 @@ def _reduce(points, width):
     return points[np.unique(np.concatenate((starts, a, b, ends - 1)))]
 
 
-def reduce_live(times, values, pixels, hz):
+def reduce_live(times, values, pixels, gap_before):
     if len(times) < 2:
         return times, values
-    gap_us = int(max(.25, 6 / max(1, hz)) * US)
-    if len(times) <= pixels * 4 and np.max(np.diff(times)) <= gap_us / US:
+    if len(times) <= pixels * 4 and not gap_before.any() and np.max(np.diff(times)) <= FEEDBACK_STALE_S:
         return times, values
     stamps = np.rint(times * US).astype(np.int64)
-    points = _gaps(_points(stamps, values), gap_us)
+    points = _gaps(_points(stamps, values), _DEVICE_GAP_US, gap_before)
     if len(points) > pixels * 4:
         width = max(1, math.ceil((stamps[-1] - stamps[0] + 1) / pixels))
         points = _reduce(points, width)
@@ -356,7 +362,8 @@ def _finish(db, hz=None, cancel=None, progress=lambda _value: None, complete=Tru
         diff = np.diff(stamp)
         positive = diff[diff > 0]
         period = float(np.median(positive)) if len(positive) else 100_000
-    gap = max(250_000, int(period * 6)) if gap_us is None else gap_us
+    min_gap = _DEVICE_GAP_US if hz else 250_000
+    gap = max(min_gap, int(period * 6)) if gap_us is None else gap_us
     base = max(16_000, int(period * 16))
     levels = 1
     while (last - first) // (base * _STEP ** (levels - 1)) > 16:
@@ -831,7 +838,8 @@ def save_copy(info, path, cancel, progress):
             if not info.complete:
                 _metadata(destination, {"copied_from_incomplete": True})
             if not info.levels:
-                _finish(destination, cancel=cancel, progress=progress)
+                rate = destination.execute("SELECT value FROM metadata WHERE key='sample_hz'").fetchone()
+                _finish(destination, hz=json.loads(rate[0]) if rate else None, cancel=cancel, progress=progress)
             elif not info.complete:
                 _metadata(destination, {"complete": True})
                 destination.commit()

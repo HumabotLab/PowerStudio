@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.curve_records import FEEDBACK_STALE_S
 from app.menus import install_menu
 from app.panels.activity_bar import ActivityBar
 from app.panels.connection_bar import ConnectionBar
@@ -38,13 +39,13 @@ from axpp.simulator import Simulator
 from axpp.transport import SIMULATOR_PORT
 
 APP_TITLE = "Power Studio"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 
 
 class DeviceBridge(QObject):
     """把设备线程的回调收成信号，界面槽在主线程执行。"""
 
-    status_received = Signal(object, float)
+    status_received = Signal(object, float, bool)
     link_changed = Signal(bool, str)
     write_done = Signal(str, bool, str)
     busy_changed = Signal(bool)
@@ -64,11 +65,12 @@ class DeviceBridge(QObject):
 
     def _status(self, status: Status) -> None:
         now = time.monotonic()
-        if self._feedback_lost:
+        gap_before = self._feedback_lost
+        if gap_before:
             self._record_event("feedback_restored", "", now)
             self._feedback_lost = False
         self._record_sample(status, now)
-        self.status_received.emit(status, now)
+        self.status_received.emit(status, now, gap_before)
 
     def _link(self, connected: bool, message: str) -> None:
         self._feedback_lost = False
@@ -433,7 +435,7 @@ class MainWindow(QMainWindow):
         else:
             self.status.show_message("上位机已断开，设备输出状态未知", "info")
 
-    def _on_status(self, status: Status, sampled_at: float | None = None) -> None:
+    def _on_status(self, status: Status, sampled_at: float | None = None, gap_before: bool = False) -> None:
         now = time.monotonic() if sampled_at is None else sampled_at
         if self._t0 is None:
             self._t0 = now
@@ -446,7 +448,7 @@ class MainWindow(QMainWindow):
                           and not self._seq_expected_off and self.control.sequence.stop_on_output_loss.isChecked())
         self._output_on = status.output_on
         self.feedback.update_status(status, stale=False)
-        self.connection.set_meters(status.input_voltage_v, status.temperature_c, stale=False)
+        self.connection.set_temperature(status.temperature_c)
         self.connection.set_mode(status.constant_current)
         self.connection.set_output(status.output_on)
         self.control.set_output_on(status.output_on)
@@ -462,6 +464,7 @@ class MainWindow(QMainWindow):
                 output_on=status.output_on,
             ),
             sampled_at=now,
+            gap_before=gap_before,
         )
         if unexpected_off:
             self._seq_fail("序列已停止：检测到输出异常关闭")
@@ -486,14 +489,14 @@ class MainWindow(QMainWindow):
         self._refresh_status_metrics()
         if not self._connected or self._last_status_at is None or self._sticky_error:
             return
-        if time.monotonic() - self._last_status_at > 1:
+        if time.monotonic() - self._last_status_at > FEEDBACK_STALE_S:
             self.feedback.set_stale(True)
             self.connection.set_meters_stale(True)
             self.status.show_message("反馈中断", "error")
 
     def _refresh_status_metrics(self) -> None:
         active = (self._connected and self._last_status_at is not None
-                  and time.monotonic() - self._last_status_at <= 1)
+                  and time.monotonic() - self._last_status_at <= FEEDBACK_STALE_S)
         recording = self.plot.recording_progress()
         points = self.plot.live_sample_count if self._connected else None
         if recording is None:

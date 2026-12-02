@@ -1,3 +1,4 @@
+import math
 import os
 import time
 from pathlib import Path
@@ -255,6 +256,24 @@ def test_sampling_rate_dropdown_has_five_working_presets(rendered_panel):
         choice.setValue(rate)
         assert choice.value() == rate
     assert changes == [20, 30, 40, 50, 10]
+
+
+def test_live_trace_bridges_short_retries_and_preserves_feedback_gaps(rendered_panel):
+    _application, panel = rendered_panel
+    panel.clear_live()
+    panel.sample_hz.setValue(50)
+    for stamp in (0, .02, .35, .37, .57, .59, 1.7, 1.72):
+        panel.add_sample(Sample(stamp, 5, 1, 5, 19, 25, False, True), gap_before=stamp == .57)
+
+    panel._redraw()
+    for curve in panel.curves.values():
+        times, values = curve.getOriginalDataset()
+        assert [stamp for stamp, value in zip(times, values) if math.isnan(value)] == [.57, 1.7]
+
+    snapshot = panel._export_snapshot()
+    times, values = snapshot.overview()["voltage_v"]
+    assert [stamp for stamp, value in zip(times, values) if math.isnan(value)] == [.57, 1.7]
+    assert snapshot.count == 8
 
 
 def test_more_menu_applies_settings_and_exports_a_collision_safe_png(rendered_panel, monkeypatch, tmp_path):

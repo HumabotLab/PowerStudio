@@ -1,5 +1,5 @@
 #define AppName "Power Studio"
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 #define AppExeName "Power Studio.exe"
 
 #ifndef AppSourceDir

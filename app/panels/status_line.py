@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QWidget
 
 from app.icons import IconView
@@ -25,15 +26,13 @@ class StatusLine(QFrame):
         self.link_dot.setObjectName("statusInfo")
         self.connection = QLabel("未连接")
         self.connection.setObjectName("statusDetail")
-        link = QHBoxLayout()
-        link.setSpacing(6)
-        link.addWidget(self.link_dot)
-        link.addWidget(self.connection)
-        layout.addLayout(link)
+        layout.addLayout(self._dot_row(self.link_dot, self.connection))
 
         self._sequence, self.sequence = self._segment(layout, "statusSequence", "chevrons-right")
         self._step, self.step = self._segment(layout)
-        self._acquisition, self.acquisition = self._segment(layout)
+        self.acquisition_dot = QLabel("●")
+        self.acquisition_dot.setObjectName("statusConnected")
+        self._acquisition, self.acquisition = self._segment(layout, dot=self.acquisition_dot)
         self._recording, self.recording = self._segment(layout)
         self._points, self.points = self._segment(layout)
         self._message_divider = self._divider()
@@ -49,7 +48,15 @@ class StatusLine(QFrame):
         line.setFixedSize(1, 15)
         return line
 
-    def _segment(self, layout, name="statusDetail", icon=None):
+    @staticmethod
+    def _dot_row(dot: QLabel, label: QLabel) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(dot, alignment=Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(label, alignment=Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    def _segment(self, layout, name="statusDetail", icon=None, *, dot=None):
         host = QWidget()
         row = QHBoxLayout(host)
         row.setContentsMargins(0, 0, 0, 0)
@@ -59,7 +66,10 @@ class StatusLine(QFrame):
             row.addWidget(IconView(icon, 16, "green"))
         label = QLabel()
         label.setObjectName(name)
-        row.addWidget(label)
+        if dot is None:
+            row.addWidget(label)
+        else:
+            row.addLayout(self._dot_row(dot, label))
         layout.addWidget(host)
         host.hide()
         return host, label
@@ -77,7 +87,7 @@ class StatusLine(QFrame):
         self._step.setVisible(bool(total))
 
     def show_acquisition(self, active: bool, points: int | None, rate: int | None) -> None:
-        self.acquisition.setText("●  采集中" if active else "")
+        self.acquisition.setText("采集中" if active else "")
         self._acquisition.setVisible(active)
         rate_text = f"  ({rate} Hz)" if rate is not None else ""
         self.points.setText(f"数据点  {points:,}{rate_text}" if points is not None else "")

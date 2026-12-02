@@ -63,14 +63,11 @@ class ConnectionBar(QFrame):
         settings_layout.addLayout(_field_row("端口", self.port, self.refresh_button))
         settings_layout.addLayout(_field_row("波特率", self.baud, self.link_button))
 
-        self.input_voltage = QLabel("输入 —")
-        self.input_voltage.setObjectName("readingPill")
         self.temperature = QLabel("温度 — ℃")
         self.temperature.setObjectName("readingPill")
         self.sample_rate = QLabel("频率 — Hz")
         self.sample_rate.setObjectName("readingPill")
         self.sample_rate.setToolTip("实际收到的查询频率")
-        self._meter_voltage: float | None = None
         self._meter_temperature: float | None = None
         self._sample_hz: float | None = None
 
@@ -93,8 +90,7 @@ class ConnectionBar(QFrame):
         separator.setObjectName("statusSeparator")
         separator.setFixedSize(1, 24)
         summary.addWidget(separator)
-        for label, icon in ((self.input_voltage, "zap"), (self.temperature, "thermometer"),
-                            (self.sample_rate, "activity")):
+        for label, icon in ((self.temperature, "thermometer"), (self.sample_rate, "activity")):
             summary.addWidget(_status_badge(label, icon))
         mode_badge = _status_badge(self.mode_pill, "gauge", "modeBadge")
         mode_badge.setToolTip(self.mode_pill.toolTip())
@@ -114,7 +110,7 @@ class ConnectionBar(QFrame):
         self._set_pill(self.output_pill, "unknown")
         self._set_pill(self.mode_pill, "unknown")
         self._set_pill(self.link_dot, "off")
-        for label in (self.input_voltage, self.temperature, self.sample_rate):
+        for label in (self.temperature, self.sample_rate):
             self._set_pill(label, "off")
 
     def lock_status_widths(self) -> None:
@@ -123,7 +119,6 @@ class ConnectionBar(QFrame):
         for label, samples in (
             (self.link_pill, ("未连接", "已连接", "连接中")),
             (self.port_name, ("COM65535", "仿真器", "—")),
-            (self.input_voltage, ("输入 655.35 V", "输入 — V")),
             (self.temperature, ("温度 6553.5 ℃", "温度 -100.0 ℃", "温度 — ℃")),
             (self.sample_rate, ("频率 999 Hz", "频率 — Hz")),
             (self.mode_pill, ("模式 CV", "模式 CC", "模式 —")),
@@ -189,9 +184,7 @@ class ConnectionBar(QFrame):
             self.mode_pill.setText("模式 —")
             self._set_pill(self.mode_pill, "unknown")
             self.set_output(None)
-        self._paint_meter(self.input_voltage, "输入", self._meter_voltage, ".2f", "V", not connected)
-        self._paint_meter(self.temperature, "温度", self._meter_temperature, ".1f", "℃", not connected)
-        self._paint_meter(self.sample_rate, "频率", self._sample_hz, ".0f", "Hz", not connected)
+        self.set_meters_stale(not connected)
 
     def set_mode(self, constant_current: bool) -> None:
         if constant_current:
@@ -201,19 +194,17 @@ class ConnectionBar(QFrame):
             self.mode_pill.setText("模式 CV")
             self._set_pill(self.mode_pill, "cv")
 
-    def set_meters(self, voltage: float | None, temperature: float | None, stale: bool = False) -> None:
-        self._meter_voltage = voltage
+    def set_temperature(self, temperature: float | None, stale: bool = False) -> None:
         self._meter_temperature = temperature
-        self._paint_meter(self.input_voltage, "输入", voltage, ".2f", "V", stale)
         self._paint_meter(self.temperature, "温度", temperature, ".1f", "℃", stale)
 
     def set_meters_stale(self, stale: bool) -> None:
-        self.set_meters(self._meter_voltage, self._meter_temperature, stale)
+        self.set_temperature(self._meter_temperature, stale)
         self.set_sample_rate(self._sample_hz, stale)
 
     def clear_meters(self) -> None:
-        self.set_meters(None, None, False)
-        self.set_sample_rate(None, False)
+        self.set_temperature(None)
+        self.set_sample_rate(None)
 
     def set_sample_rate(self, hertz: float | None, stale: bool = False) -> None:
         self._sample_hz = hertz

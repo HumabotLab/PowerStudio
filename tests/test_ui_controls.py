@@ -161,14 +161,12 @@ def test_status_data_changes_never_resize_summary_or_badges(theme):
     assert mode_badge.icon_view.name == "gauge"
     assert mode_badge.icon_view.tone == "muted"
     widgets = (connection.summary, connection.connection_badge, connection.link_pill, connection.port_name,
-               connection.input_voltage, connection.temperature, connection.sample_rate,
-               connection.mode_pill, mode_badge, connection.output_pill,
-               connection.input_voltage.parentWidget(), connection.temperature.parentWidget(),
-               connection.sample_rate.parentWidget(), connection.output_pill.parentWidget())
+               connection.temperature, temperature_badge, connection.sample_rate, connection.sample_rate.parentWidget(),
+               connection.mode_pill, mode_badge, connection.output_pill, connection.output_pill.parentWidget())
     baseline = [widget.geometry() for widget in widgets]
     connection.set_connected(True)
-    for voltage, temperature, hertz in ((0, 0, 1), (19.72, 29.3, 10), (655.35, 6553.5, 999), (None, None, None)):
-        connection.set_meters(voltage, temperature)
+    for temperature, hertz in ((0, 1), (29.3, 10), (6553.5, 999), (None, None)):
+        connection.set_temperature(temperature)
         connection.set_sample_rate(hertz)
         for output in (None, True, False):
             connection.set_output(output)

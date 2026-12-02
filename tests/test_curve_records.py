@@ -59,6 +59,38 @@ def test_lod_preserves_spikes_and_uses_exact_partial_interval_extrema(tmp_path):
     assert records.open_record(copy).count == count
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_device_record_joins_retry_gaps_in_raw_and_overview_plots(tmp_path, legacy):
+    path = tmp_path / "device.pslog"
+    times = np.arange(2000, dtype=np.int64) * 20_000
+    times[100:] += 310_000
+    times[550:] += 180_000
+    times[1050:] += 1_100_000
+    rows = [(int(stamp), 5, 1, 5, 19, 25, 0, 1, index == 550) for index, stamp in enumerate(times)]
+    cancel = Event()
+    records.save_samples(path, rows, cancel, lambda _: None, len(rows), {"sample_hz": 50},
+                         gap_column=True, gap_us=250_000 if legacy else None)
+
+    info = records.open_record(path)
+    assert info.complete and info.gap_us == records.US
+    assert (info.levels == 0) == legacy
+    expected_gaps = set(times[[550, 1050]] / records.US)
+
+    def assert_gaps(record, pixels, overview=False):
+        plot = records.query_view(record, record.bounds, pixels, overview=overview)
+        stamps, values = plot.curves["voltage_v"]
+        assert set(stamps[np.isnan(values)]) == expected_gaps
+
+    assert_gaps(info, 1200)
+    assert_gaps(info, 64, overview=True)
+
+    copy = tmp_path / "copy.pslog"
+    records.save_copy(info, copy, cancel, lambda _: None)
+    copied = records.open_record(copy)
+    assert copied.levels > 0
+    assert_gaps(copied, 64, overview=True)
+
+
 def test_incomplete_record_opens_and_copy_rebuilds_its_index(tmp_path):
     path = tmp_path / "interrupted.pslog"
     with closing(sqlite3.connect(path)) as db:

@@ -111,7 +111,9 @@ def test_window_connects_to_simulator_and_writes_voltage():
     assert device_items["断开设备"].isEnabled()
     assert device_items["关闭输出"].isEnabled()
     assert abs(_reading(window) - 5) < 0.05
-    assert "19.72" in window.connection.input_voltage.text()
+    assert window.connection.summary.findChildren(QLabel, "readingPill") == [
+        window.connection.temperature, window.connection.sample_rate,
+    ]
     assert window.feedback.input_voltage.value.text() == "19.72"
     assert "29.3" in window.connection.temperature.text()
     assert not hasattr(window.connection, "device_title")

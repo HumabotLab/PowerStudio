@@ -222,6 +222,7 @@ class LiveExport:
     series: dict[str, np.ndarray]
     modes: np.ndarray
     outputs: np.ndarray
+    gap_before: np.ndarray
     metadata: dict
 
     @property
@@ -238,7 +239,7 @@ class LiveExport:
 
     def overview(self):
         times = self.stamps.astype(float) / records.US
-        return {key: records.reduce_live(times, self.series[key], 600, self.metadata["sample_hz"])
+        return {key: records.reduce_live(times, self.series[key], 600, self.gap_before)
                 for key in records.CURVE_KEYS}
 
     def write(self, choice, cancel, progress):
@@ -250,7 +251,9 @@ class LiveExport:
                        int(self.modes[index]), int(self.outputs[index]))
         if choice.path.suffix.lower() == ".csv":
             return records.write_csv(choice.path, rows(), cancel, progress, right - left, choice.channels)
-        return records.save_samples(choice.path, rows(), cancel, progress, right - left, self.metadata, choice.channels)
+        samples = ((*row, int(gap)) for row, gap in zip(rows(), self.gap_before[left:right]))
+        return records.save_samples(choice.path, samples, cancel, progress, right - left,
+                                    self.metadata, choice.channels, gap_column=True)
 
 
 def _major_step(span: float) -> float:
@@ -401,6 +404,7 @@ class PlotPanel(QFrame):
         self._series = {key: np.empty(_CAPACITY, np.float64) for key in _STORED}
         self._cc = np.empty(_CAPACITY, np.uint8)
         self._on = np.empty(_CAPACITY, np.uint8)
+        self._gap_before = np.empty(_CAPACITY, bool)
         self._history: records.RecordInfo | None = None
         self._saved_history_path: Path | None = None
         self._history_cache: records.LodCache | None = None
@@ -657,7 +661,7 @@ class PlotPanel(QFrame):
             ranges[key] = tuple(view.viewRange()[1])
         return ranges
 
-    def add_sample(self, sample: Sample, sampled_at: float | None = None) -> None:
+    def add_sample(self, sample: Sample, sampled_at: float | None = None, *, gap_before: bool = False) -> None:
         was_empty = self._count == 0
         if was_empty:
             self._live_time_origin = (time.monotonic() if sampled_at is None else sampled_at) - sample.t
@@ -669,6 +673,7 @@ class PlotPanel(QFrame):
             self._series[key][index] = getattr(sample, key)
         self._cc[index] = 1 if sample.constant_current else 0
         self._on[index] = 1 if sample.output_on else 0
+        self._gap_before[index] = gap_before
         self._head = (index + 1) % _CAPACITY
         self._count = min(_CAPACITY, self._count + 1)
         if self._view == "live":
@@ -1038,7 +1043,7 @@ class PlotPanel(QFrame):
         metadata = {"device": "AX PP330S", "started_at": self._live_started_at,
                     "sample_hz": self.sample_hz.value()}
         return LiveExport(stamps, {key: values[order] for key, values in series.items()},
-                          cc[order], output[order], metadata)
+                          cc[order], output[order], self._gap_before[order], metadata)
 
     def _on_layout(self) -> None:
         self._layout_mode = str(self.layout_box.currentData())
@@ -1160,18 +1165,19 @@ class PlotPanel(QFrame):
             self._update_cursor_marks()
             return
         span = self._display_span(max(0.0, x0 - 0.05), x1 + 0.05)
-        times = None if span is None else span[0]
+        pixels = max(64, round(self._master().width()))
         extrema = {}
         for key, curve in self.curves.items():
             if key not in visible or span is None:
                 curve.setData([], [])
                 curve.hide()
                 continue
-            raw = span[1][key]
+            times, series, gaps = span
+            raw = series[key]
             inside = raw[(times >= x0) & (times <= x1) & np.isfinite(raw)]
             if len(inside):
                 extrema[key] = float(inside.min()), float(inside.max())
-            x, y = records.reduce_live(times, raw, max(64, round(self._master().width())), self.sample_hz.value())
+            x, y = records.reduce_live(times, raw, pixels, gaps)
             curve.show()
             curve.setData(x, y, connect="finite")
         self._apply_y(visible, extrema)
@@ -1991,9 +1997,9 @@ class PlotPanel(QFrame):
         if span is None:
             track.set_curves([])
             return
-        times, series = span
+        times, series, gaps = span
         pixels = max(64, min(650, track.width() // 2))
-        track.set_curves([(color, *records.reduce_live(times, series[key], pixels, self.sample_hz.value()))
+        track.set_curves([(color, *records.reduce_live(times, series[key], pixels, gaps))
                           for key, _title, color, *_rest in self._visible_channels()])
 
     def _set_x_range(self, start: float, end: float) -> None:
@@ -2105,21 +2111,22 @@ class PlotPanel(QFrame):
             return np.arange(self._count)
         return np.concatenate((np.arange(self._head, _CAPACITY), np.arange(self._head)))
 
-    def _display_span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
+    def _display_span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray] | None:
         if self._paused_until is None:
             return self._span(x0, x1)
         span = self._span(x0, min(x1, self._paused_until))
         if span is None:
             return None
-        times, series = span
+        times, series, gaps = span
         end = np.searchsorted(times, self._paused_until, side="right")
-        return (times[:end], {key: values[:end] for key, values in series.items()}) if end else None
+        return (times[:end], {key: values[:end] for key, values in series.items()}, gaps[:end]) if end else None
 
-    def _span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
+    def _span(self, x0: float, x1: float) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray] | None:
         if self._count == 0:
             return None
         pieces_t = []
         pieces_y = {key: [] for key in self._series}
+        pieces_gap = []
         segments = [(0, self._count)] if self._count < _CAPACITY else ((self._head, _CAPACITY), (0, self._head))
         for start, stop in segments:
             times = self._t[start:stop]
@@ -2130,8 +2137,10 @@ class PlotPanel(QFrame):
             if left >= right:
                 continue
             pieces_t.append(times[left:right])
+            data_slice = slice(start + left, start + right)
+            pieces_gap.append(self._gap_before[data_slice])
             for key in self._series:
-                pieces_y[key].append(self._series[key][start + left : start + right])
+                pieces_y[key].append(self._series[key][data_slice])
         if not pieces_t:
             return None
         times = pieces_t[0] if len(pieces_t) == 1 else np.concatenate(pieces_t)
@@ -2140,7 +2149,8 @@ class PlotPanel(QFrame):
             for key, chunks in pieces_y.items()
             if chunks
         }
-        return times, values
+        gaps = pieces_gap[0] if len(pieces_gap) == 1 else np.concatenate(pieces_gap)
+        return times, values, gaps
 
 def _pin_grid(axis) -> None:
     """网格刻度固定用浅色，避免横线跟着曲线的坐标轴颜色走。"""
@@ -2194,6 +2204,7 @@ def _left_axis_width(axis: pg.AxisItem) -> float:
 
 
 _CURSOR_RED = "#E5484D"
+_CURSOR_CORNER_RADIUS = 5
 _DELTA_TEXT = "#C47B00"
 
 
@@ -2430,6 +2441,21 @@ class CursorBadge(pg.GraphicsObject):
         self._color = QColor(color)
         self._host = host
         self._drag_offset = 0.0
+
+        half_width, top, shoulder_y, tip_y = 16, -32, -12, 1
+        radius = _CURSOR_CORNER_RADIUS
+        diameter = 2 * radius
+        shoulder_turn = math.atan2(half_width, tip_y - shoulder_y)
+        shoulder_arc_y = shoulder_y - radius * (1 + math.tan(shoulder_turn / 2))
+        angle = math.degrees(shoulder_turn)
+        self._outline = QPainterPath(QPointF(-half_width + radius, top))
+        self._outline.arcTo(QRectF(half_width - diameter, top, diameter, diameter), 90, -90)
+        self._outline.arcTo(QRectF(half_width - diameter, shoulder_arc_y, diameter, diameter), 0, -angle)
+        self._outline.lineTo(0, tip_y)
+        self._outline.arcTo(QRectF(-half_width, shoulder_arc_y, diameter, diameter), 180 + angle, -angle)
+        self._outline.arcTo(QRectF(-half_width, top, diameter, diameter), 180, -90)
+        self._outline.closeSubpath()
+
         self.setFlag(self.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -2470,16 +2496,9 @@ class CursorBadge(pg.GraphicsObject):
 
     def paint(self, painter, *args) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        path = QPainterPath()
-        path.moveTo(-16, -32)
-        path.lineTo(16, -32)
-        path.lineTo(16, -12)
-        path.lineTo(0, 1)
-        path.lineTo(-16, -12)
-        path.closeSubpath()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._color)
-        painter.drawPath(path)
+        painter.drawPath(self._outline)
         font = QFont()
         font.setPixelSize(12)
         font.setBold(True)
@@ -2524,7 +2543,7 @@ class ValueTag(pg.GraphicsObject):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(QPen(self._color, 1.4))
         painter.setBrush(QColor(16, 22, 32, 220))
-        painter.drawRoundedRect(self._rect, 5, 5)
+        painter.drawRoundedRect(self._rect, _CURSOR_CORNER_RADIUS, _CURSOR_CORNER_RADIUS)
         painter.setFont(self._font)
         painter.setPen(QColor("#F4F7FB"))
         painter.drawText(self._rect, int(Qt.AlignmentFlag.AlignCenter), self._text)
